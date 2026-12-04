@@ -1,0 +1,9 @@
+name = "mochy-qobuz"
+main = "worker.js"
+compatibility_date = "2024-01-01"
+
+# Secrets (never commit these):
+#   wrangler secret put QOBUZ_AUTH_TOKEN
+# Optional overrides:
+#   wrangler secret put QOBUZ_APP_ID
+#   wrangler secret put QOBUZ_APP_SECRET

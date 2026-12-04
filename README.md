@@ -1,0 +1,74 @@
+# Ultima
+
+Free FLAC for [Mochy-Music](https://github.com/realidkroo/Mochy-Music), no account, no
+subscription. A web module that fans out to free sources in parallel and returns
+lossless streams Mochy can play.
+
+Live at **https://mochy-freeflac.vercel.app** — add it in Mochy under
+Settings → Modules → Find more sources:
+
+```
+https://mochy-freeflac.vercel.app/manifest.json
+```
+
+![Ultima logo](vercel/public/logo.png)
+
+## Sources
+
+| Source | What it serves | Status |
+|---|---|---|
+| Monochrome (`tracks.monochrome.st`) | Mainstream, FLAC | Live, fragile, no backup |
+| Instable (`instable.arcod.xyz`) | Qobuz catalog, up to 24-bit FLAC | Live; the auth gate is presence-only, a dummy `Authorization` header passes |
+| Muzo Data (`data.kouzu.in`) | YouTube Music search + real 16-bit FLAC resolve, 1 credit per play, 100 free credits/day | Live, needs `MUZO_API_KEY` |
+| Archive.org | Live shows, 78s, netlabels, FLAC | Live |
+
+Qobuz community instances were removed in v2.1.0: no live free instance exists,
+and Qobuz has banned Qobuz-DL accounts since Oct 2025. The removed code is kept
+in `qobuz-instances-removed.js` in case a live instance ever appears.
+
+## How it works
+
+`worker.js` is the whole module, one file, no build step. It speaks Mochy's web
+module protocol:
+
+- `GET /manifest.json` — id, name, version, resources, look
+- `GET /search?q=` — tracks from every source, deduped by ISRC, capped at 10,
+  stream URLs inlined for the top candidates so Mochy skips `/stream` calls
+- `GET /stream/{id}?quality=` — resolves a stream URL; Muzo tracks resolve
+  lazily here (1 credit) and the audio is proxied server-side so the API key
+  never leaves the server
+- `GET /lyrics?title=&artist=&album=&duration=`
+
+IDs are `f1:<src>:<...>:<trackId>` (`m` Monochrome, `n` Instable, `z` Muzo,
+`i` Archive.org).
+
+## Deploy
+
+### Vercel (live)
+
+`vercel/` holds the Edge Function deployment (`api/index.js` wraps `worker.js`,
+`vercel.json` rewrites everything to it, `public/` holds the logo). Set
+`MUZO_API_KEY` as an encrypted production env var, then deploy.
+
+### Anywhere else
+
+`worker.js` exports a `fetch` handler in the Workers format; `server.mjs` adapts
+it to plain Node. `wrangler.toml` is the Cloudflare Workers config.
+
+## Env vars
+
+| Var | Required | Notes |
+|---|---|---|
+| `MONO_SERVERS` | No | Comma-separated Monochrome servers; default `https://tracks.monochrome.st` |
+| `MUZO_API_KEY` | No | Muzo Data key (free at https://data.kouzu.in/console, 100 credits/day). Provider is skipped entirely when unset |
+
+## Notes
+
+- Mochy web manifests have no icon field, so the logo shows on the site, not in
+  Mochy's module list. Enabling the module tints Mochy violet (`accentColor`
+  `#8B5CF6`).
+- `worker-qobuz-direct.js` is the earlier direct-Qobuz version (own paid token,
+  MD5 request signing), kept as an upgrade path.
+- Free FLAC has one honest trade: these are community-run servers. They go down,
+  get slow, disappear. The worker tracks failing servers and skips them briefly,
+  races everything in parallel, and never lets one dead server hold up a search.
