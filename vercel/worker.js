@@ -18,7 +18,7 @@
 //                   optional ArchivePool read key; enables Qobuz instance
 //                   discovery when the pool actually has live instances
 //   ARCHIVEPOOL_URL optional ArchivePool base URL
-const MODULE_VERSION = "2.2.2";
+const MODULE_VERSION = "2.2.3";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
 const PER_CALL_MS = 8000;
 const SEARCH_LIMIT = 10;
@@ -79,7 +79,7 @@ async function get(url, { timeoutMs = PER_CALL_MS, headers = {}, retries = 0 } =
   for (let attempt = 0; ; attempt++) {
     const r = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { "User-Agent": "Ultima/2.2.2", Accept: "application/json", ...headers },
+      headers: { "User-Agent": "Ultima/2.2.3", Accept: "application/json", ...headers },
     });
     const text = await r.text();
     // Retry only an immediate gateway-style failure. Never retry a timeout:
@@ -440,7 +440,7 @@ async function searchArchive(q, quality = "hires") {
   const search = async (query) => {
     const r = await get(
       `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}&${rows}`,
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.2" } }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.3" } }
     );
     const docs = (r.body && r.body.response && r.body.response.docs) || [];
     if (docs.length) {
@@ -452,7 +452,7 @@ async function searchArchive(q, quality = "hires") {
     const scrape = await get(
       `https://archive.org/services/search/v1/scrape?q=${encodeURIComponent(query)}`
         + "&fields=identifier,title,creator,downloads&count=100&sorts=downloads%20desc",
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.2" } }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.3" } }
     );
     const items = (scrape.body && scrape.body.items) || [];
     noteProvider("archive", {
@@ -477,7 +477,7 @@ async function searchArchive(q, quality = "hires") {
       docs.slice(0, 5).map(async (doc, itemIndex) => {
         const m = await get(
           `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
-          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.2" } }
+          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.3" } }
         );
         return { doc, meta: m.body, itemIndex };
       })
@@ -860,6 +860,28 @@ function landingPage(env) {
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
+
+// Small deterministic orchestrator: providers race in parallel, but one slow
+// source should not hold the whole search hostage. After the soft deadline,
+// return when at least two source families have useful results or three have
+// settled. Slow jobs keep running and populate the warm cache for next time.
+async function collectProviderGroups(jobs) {
+  const groups = jobs.map(() => []);
+  let settledCount = 0;
+  const tracked = jobs.map((job, index) => Promise.resolve(job).then(
+    (value) => { groups[index] = Array.isArray(value) ? value : []; },
+    () => { groups[index] = []; }
+  ).finally(() => { settledCount++; }));
+  const allDone = Promise.allSettled(tracked);
+
+  await Promise.race([allDone, sleep(2500)]);
+  const useful = groups.filter((group) => group.length > 0).length;
+  if (settledCount < jobs.length && useful < 2 && settledCount < 3) {
+    await Promise.race([allDone, sleep(2000)]);
+  }
+  return groups;
+}
+
 async function handleSearch(url, env) {
   const q = (url.searchParams.get("q") || "").trim();
   if (!q) return json({ tracks: [] });
@@ -887,38 +909,38 @@ async function handleSearch(url, env) {
     ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])));
   }
 
-  const settled = await Promise.allSettled(jobs);
-  const groups = settled.map((s) => s.status === "fulfilled" ? s.value : []);
+  const groups = await collectProviderGroups(jobs);
   const ranked = rankAndInterleave(groups, q);
 
   // Inline stream URLs for the top candidates, so Mochy skips /stream calls.
   // Archive.org hi-res files are the exception: leaving streamURL off lets
   // /stream report bit depth/sample rate, so Mochy can reject a rate the
   // phone cannot decode instead of playing silence.
-  await Promise.allSettled(ranked.slice(0, INLINE_LIMIT).map(async (t) => {
+  const inlineJobs = ranked.slice(0, INLINE_LIMIT).map(async (t) => {
     if (t._src === "mono" && t._kind === "streamer") {
       t.streamURL = `${t._server}/track/${encodeURIComponent(t.id)}`;
     } else if (t._src === "mono" && t._kind === "relay") {
       const u = await relayStreamUrl(t._server, t.id);
       if (u) t.streamURL = u;
+      else t._streamUnavailable = true;
     } else if (t._src === "instable") {
       const stream = await instableStream(t.id, quality);
       if (stream) t.streamURL = stream.url;
+      else t._streamUnavailable = true;
     } else if (t._src === "qobuz") {
       const stream = await qobuzInstanceStream(t._server, t.id, quality);
       if (stream) t.streamURL = stream.url;
+      else t._streamUnavailable = true;
     } else if (t._src === "ia" && (t._sampleRate || 44100) > 48000) {
       delete t.streamURL;
     }
-  }));
+  });
+  await Promise.race([Promise.allSettled(inlineJobs), sleep(1500)]);
 
   // A candidate whose stream we just proved unavailable should not win
   // Mochy's matcher and then fail playback. Drop it and let the next
   // source's copy of the song take its place.
-  const playable = ranked.filter((t, index) => index >= INLINE_LIMIT
-    || !["instable", "qobuz"].includes(t._src)
-    && !(t._src === "mono" && t._kind === "relay")
-    || Boolean(t.streamURL));
+  const playable = ranked.filter((t) => !t._streamUnavailable);
 
   const tracks = playable.map((t) => {
     const out = { title: t.title, artist: t.artist, album: t.album,
