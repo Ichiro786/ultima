@@ -18,7 +18,7 @@
 //                   optional ArchivePool read key; enables Qobuz instance
 //                   discovery when the pool actually has live instances
 //   ARCHIVEPOOL_URL optional ArchivePool base URL
-const MODULE_VERSION = "2.2.0";
+const MODULE_VERSION = "2.2.1";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
 const PER_CALL_MS = 8000;
 const SEARCH_LIMIT = 10;
@@ -79,7 +79,7 @@ async function get(url, { timeoutMs = PER_CALL_MS, headers = {}, retries = 0 } =
   for (let attempt = 0; ; attempt++) {
     const r = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { "User-Agent": "Ultima/2.2", Accept: "application/json", ...headers },
+      headers: { "User-Agent": "Ultima/2.2.1", Accept: "application/json", ...headers },
     });
     const text = await r.text();
     // Retry only an immediate gateway-style failure. Never retry a timeout:
@@ -440,7 +440,7 @@ async function searchArchive(q, quality = "hires") {
   const search = async (query) => {
     const r = await get(
       `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}&${rows}`,
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2" } }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.1" } }
     );
     const docs = (r.body && r.body.response && r.body.response.docs) || [];
     if (docs.length) {
@@ -452,7 +452,7 @@ async function searchArchive(q, quality = "hires") {
     const scrape = await get(
       `https://archive.org/services/search/v1/scrape?q=${encodeURIComponent(query)}`
         + "&fields=identifier,title,creator,downloads&count=100&sorts=downloads%20desc",
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2" } }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.1" } }
     );
     const items = (scrape.body && scrape.body.items) || [];
     noteProvider("archive", {
@@ -477,7 +477,7 @@ async function searchArchive(q, quality = "hires") {
       docs.slice(0, 5).map(async (doc, itemIndex) => {
         const m = await get(
           `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
-          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2" } }
+          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.1" } }
         );
         return { doc, meta: m.body, itemIndex };
       })
@@ -669,7 +669,7 @@ async function searchMuzo(q, env) {
 
 // Resolve the FLAC URL for one videoId (1 credit). Accepts both documented
 // response shapes: url / urls[0] / losslessUrl.
-async function muzoLosslessUrl(videoId, env) {
+async function resolveMuzoLosslessUrl(videoId, env) {
   const key = muzoKey(env);
   if (!key) return null;
   try {
@@ -684,6 +684,18 @@ async function muzoLosslessUrl(videoId, env) {
       || null;
     return (u && u.startsWith("http")) ? u : null;
   } catch { return null; }
+}
+
+async function muzoLosslessUrl(videoId, env) {
+  // This verification costs 1 Muzo credit. Cache a successful result on a
+  // warm isolate so Mochy retries and repeat plays inside 10 minutes do
+  // not spend it again. Failures are cached only briefly.
+  return cachedSearch(
+    `muzo-lossless:${videoId}`,
+    () => resolveMuzoLosslessUrl(videoId, env),
+    SEARCH_CACHE_TTL_MS,
+    EMPTY_CACHE_TTL_MS
+  );
 }
 
 // Proxy the audio bytes so Mochy gets a plain URL and the key stays server-side.

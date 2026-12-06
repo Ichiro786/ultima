@@ -9,7 +9,7 @@ const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), 
 
 let counts;
 function resetCounts() {
-  counts = { mono: 0, archive: 0, instable: 0, muzo: 0, discovery: 0, qobuz: 0 };
+  counts = { mono: 0, archive: 0, instable: 0, muzo: 0, muzoLossless: 0, discovery: 0, qobuz: 0 };
 }
 resetCounts();
 
@@ -120,6 +120,11 @@ globalThis.fetch = async (input) => {
     });
   }
 
+  if (url.hostname === "data.kouzu.in" && url.pathname === "/api/v1/stream/lossless") {
+    counts.muzoLossless++;
+    return jsonResponse({ url: "https://cdn.example/muzo.flac" });
+  }
+
   if (url.hostname === "archivepool.vercel.app" && url.pathname === "/api/discovery/qobuz") {
     counts.discovery++;
     return jsonResponse({ streaming: ["https://qobuz.example"], api: ["https://qobuz.example"] });
@@ -199,4 +204,15 @@ test("ArchivePool discovery is dormant without a key and works with one", async 
   const stream = await call(`/stream/${encodeURIComponent(found.body.tracks[0].id)}?quality=lossless`, env);
   assert.equal(stream.body.url, "https://cdn.example/pool.flac");
   assert.equal(stream.body.quality, "LOSSLESS");
+});
+
+
+test("repeat Muzo stream resolves reuse the cached credit spend", async () => {
+  resetCounts();
+  const id = "f1:z:cache-video:x";
+  const first = await call(`/stream/${encodeURIComponent(id)}?quality=lossless`);
+  const second = await call(`/stream/${encodeURIComponent(id)}?quality=lossless`);
+  assert.equal(first.body.quality, "LOSSLESS");
+  assert.equal(second.body.quality, "LOSSLESS");
+  assert.equal(counts.muzoLossless, 1);
 });
