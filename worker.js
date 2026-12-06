@@ -14,15 +14,35 @@
 //   MONO_SERVERS    comma-separated Monochrome server URLs
 //                   (default: https://tracks.monochrome.st, Mochy's built-in)
 //   MUZO_API_KEY      Muzo Data API key (optional; provider skipped when unset)
-const MODULE_VERSION = "2.1.0";
+//   ARCHIVEPOOL_READ_KEY
+//                   optional ArchivePool read key; enables Qobuz instance
+//                   discovery when the pool actually has live instances
+//   ARCHIVEPOOL_URL optional ArchivePool base URL
+const MODULE_VERSION = "2.2.0";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
 const PER_CALL_MS = 8000;
 const SEARCH_LIMIT = 10;
+const RESULT_LIMIT = 10;
+const INLINE_LIMIT = 8;
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const EMPTY_CACHE_TTL_MS = 30 * 1000;
+const DISCOVERY_CACHE_TTL_MS = 60 * 60 * 1000;
+const CACHE_MAX_ENTRIES = 250;
 
 // server url -> timestamp until which it is skipped
 const cooldowns = new Map();
-// server url -> "streamer" | "relay"
+// server url -> { kind, expiresAt }
 const kinds = new Map();
+// provider search cache. Serverless isolates are ephemeral, so this is a
+// warm-instance cache: still enough to make repeat searches instant and to
+// avoid spending another Muzo search credit for the same query.
+const searchCache = new Map();
+// Last provider outcome on this warm isolate, exposed by /health. Counts and
+// HTTP statuses only; never credentials or upstream response bodies.
+const providerDiagnostics = {};
+function noteProvider(name, details) {
+  providerDiagnostics[name] = { ...details, at: new Date().toISOString() };
+}
 
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -31,16 +51,87 @@ const json = (body, status = 200) =>
   });
 
 const list = (v) => (v || "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const clone = (value) => {
+  try { return structuredClone(value); }
+  catch { return JSON.parse(JSON.stringify(value)); }
+};
 
-async function get(url, { timeoutMs = PER_CALL_MS, headers = {} } = {}) {
-  const r = await fetch(url, {
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: { "User-Agent": "Ultima/2.1", Accept: "application/json", ...headers },
-  });
-  const text = await r.text();
-  let body = null;
-  try { body = JSON.parse(text); } catch { /* not json */ }
-  return { status: r.status, ok: r.ok, body, text, headers: r.headers };
+function normText(value) {
+  return String(value || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function normQuality(value) {
+  const q = String(value || "best").toLowerCase();
+  if (q === "high" || q === "low") return "high";
+  if (q === "lossless") return "lossless";
+  return "hires"; // best, hires, HI_RES_LOSSLESS
+}
+
+async function get(url, { timeoutMs = PER_CALL_MS, headers = {}, retries = 0 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "User-Agent": "Ultima/2.2", Accept: "application/json", ...headers },
+    });
+    const text = await r.text();
+    // Retry only an immediate gateway-style failure. Never retry a timeout:
+    // that could push the whole search past Mochy's read deadline. Callers
+    // that spend credits (Muzo) leave retries at zero.
+    if (attempt < retries && [502, 503, 504].includes(r.status)) {
+      await sleep(250);
+      continue;
+    }
+    let body = null;
+    try { body = JSON.parse(text); } catch { /* not json */ }
+    return { status: r.status, ok: r.ok, body, text, headers: r.headers };
+  }
+}
+
+function pruneCache() {
+  const now = Date.now();
+  for (const [key, entry] of searchCache) {
+    if (entry.expiresAt <= now) searchCache.delete(key);
+  }
+  while (searchCache.size > CACHE_MAX_ENTRIES) {
+    searchCache.delete(searchCache.keys().next().value);
+  }
+}
+
+async function cachedSearch(key, loader, ttlMs = SEARCH_CACHE_TTL_MS, emptyTtlMs = EMPTY_CACHE_TTL_MS) {
+  const now = Date.now();
+  const hit = searchCache.get(key);
+  if (hit && hit.expiresAt > now) {
+    // Refresh insertion order so frequently used queries survive pruning.
+    searchCache.delete(key);
+    searchCache.set(key, hit);
+    return clone(await hit.promise);
+  }
+  if (hit) searchCache.delete(key);
+
+  const entry = { promise: null, expiresAt: Infinity };
+  entry.promise = Promise.resolve()
+    .then(loader)
+    .then((value) => {
+      entry.expiresAt = Date.now() + ((Array.isArray(value) && value.length === 0) || value == null
+        ? Math.min(ttlMs, emptyTtlMs)
+        : ttlMs);
+      return value;
+    })
+    .catch((error) => {
+      if (searchCache.get(key) === entry) searchCache.delete(key);
+      throw error;
+    });
+  searchCache.set(key, entry);
+  pruneCache();
+  return clone(await entry.promise);
 }
 
 function cooled(url) {
@@ -59,36 +150,83 @@ function markUp(url) { cooldowns.delete(url); }
 //           stream via {s}/s/{id}?q=flac    -> X-Relay-Stream header
 
 async function detectKind(server) {
-  if (kinds.has(server)) return kinds.get(server);
+  const cached = kinds.get(server);
+  if (cached && cached.expiresAt > Date.now()) return cached.kind;
   try {
-    const r = await get(`${server}/search/tracks?q=test&limit=1`, { timeoutMs: 5000 });
-    if (r.body && Array.isArray(r.body.tracks)) { kinds.set(server, "streamer"); return "streamer"; }
+    const r = await get(`${server}/search/tracks?q=test&limit=1`, { timeoutMs: 5000, retries: 1 });
+    if (r.body && Array.isArray(r.body.tracks)) {
+      kinds.set(server, { kind: "streamer", expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
+      return "streamer";
+    }
   } catch { /* not a streamer */ }
   try {
-    const r = await get(`${server}/search?q=test&n=1`, { timeoutMs: 5000 });
-    if (r.body && Array.isArray(r.body.data)) { kinds.set(server, "relay"); return "relay"; }
+    const r = await get(`${server}/search?q=test&n=1`, { timeoutMs: 5000, retries: 1 });
+    if (r.body && Array.isArray(r.body.data)) {
+      kinds.set(server, { kind: "relay", expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
+      return "relay";
+    }
   } catch { /* not a relay */ }
+  kinds.delete(server);
   return null;
+}
+
+function artistNames(value) {
+  if (Array.isArray(value)) {
+    return value.map((a) => typeof a === "string" ? a : a && a.name).filter(Boolean).join(", ");
+  }
+  if (value && typeof value === "object") return value.name || "";
+  return typeof value === "string" ? value : "";
+}
+
+function durationSeconds(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value > 10000 ? Math.round(value / 1000) : Math.round(value);
+  }
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (/^\d+(?:\.\d+)?$/.test(text)) return Math.round(Number(text));
+  const parts = text.split(":").map(Number);
+  if (parts.length >= 2 && parts.length <= 3 && parts.every(Number.isFinite)) {
+    return Math.round(parts.reduce((total, part) => total * 60 + part, 0));
+  }
+  return null;
+}
+
+function albumName(value) {
+  if (typeof value === "string") return value || null;
+  return (value && (value.title || value.name)) || null;
+}
+
+function titleWithVersion(track) {
+  const title = String(track.title || "").trim();
+  const version = String(track.version || "").trim();
+  return version && !title.toLowerCase().includes(version.toLowerCase())
+    ? `${title} (${version})`
+    : title;
 }
 
 function normStreamerItem(t) {
   const id = t.trackId ?? t.id;
-  if (id == null || !t.title) return null;
-  const artists = Array.isArray(t.artistNames) ? t.artistNames.join(", ") : (t.artist || "");
-  let dur = t.duration;
-  const duration = typeof dur === "number" ? (dur > 10000 ? Math.round(dur / 1000) : dur) : null;
+  if (id == null || !t.title || t.playable === false) return null;
+  const artists = artistNames(t.artistNames) || artistNames(t.artists) || t.artist || "";
   return { id: String(id), title: t.title, artist: artists,
-           album: t.albumTitle || t.releaseTitle || null,
-           duration, isrc: t.isrc || null };
+           album: t.albumTitle || t.releaseTitle || albumName(t.album),
+           duration: durationSeconds(t.duration ?? t.durationSeconds ?? t.durationMs),
+           isrc: t.isrc || null,
+           _bitDepth: t.bitDepth || t.maximumBitDepth || null,
+           _sampleRate: t.sampleRate || t.samplingRate || null };
 }
 
 function normRelayItem(t) {
   if (t.id == null || !t.title) return null;
-  const artists = String(t.artist || "").split("&").map((s) => s.trim()).filter(Boolean).join(", ");
-  let dur = t.duration;
-  const duration = typeof dur === "number" ? (dur > 10000 ? Math.round(dur / 1000) : dur) : null;
+  const artists = artistNames(t.artists)
+    || String(t.artist || "").split("&").map((s) => s.trim()).filter(Boolean).join(", ");
   return { id: String(t.id), title: t.title, artist: artists,
-           album: t.album || null, duration, isrc: t.isrc || null };
+           album: albumName(t.album),
+           duration: durationSeconds(t.duration ?? t.durationSeconds ?? t.durationMs),
+           isrc: t.isrc || null,
+           _bitDepth: t.bitDepth || t.maximumBitDepth || null,
+           _sampleRate: t.sampleRate || t.samplingRate || null };
 }
 
 async function searchMonoServer(server, q) {
@@ -97,21 +235,26 @@ async function searchMonoServer(server, q) {
   if (!kind) { markDown(server); return []; }
   try {
     const r = kind === "streamer"
-      ? await get(`${server}/search/tracks?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`)
-      : await get(`${server}/search?q=${encodeURIComponent(q)}&n=${SEARCH_LIMIT}`);
-    if (!r.ok) { markDown(server); return []; }
+      ? await get(`${server}/search/tracks?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`, { retries: 1 })
+      : await get(`${server}/search?q=${encodeURIComponent(q)}&n=${SEARCH_LIMIT}`, { retries: 1 });
+    if (!r.ok) { noteProvider("mono", { status: r.status, count: 0 }); markDown(server); return []; }
     const raw = kind === "streamer" ? (r.body && r.body.tracks) : (r.body && r.body.data);
-    if (!Array.isArray(raw)) { markDown(server); return []; }
+    if (!Array.isArray(raw)) { noteProvider("mono", { status: r.status, count: 0 }); markDown(server); return []; }
+    noteProvider("mono", { status: r.status, count: raw.length });
     markUp(server);
     const norm = kind === "streamer" ? normStreamerItem : normRelayItem;
     return raw.map(norm).filter(Boolean).map((t) => ({ ...t, _src: "mono", _server: server, _kind: kind }));
-  } catch { markDown(server); return []; }
+  } catch (error) {
+    noteProvider("mono", { error: String(error && error.name || error), count: 0 });
+    markDown(server);
+    return [];
+  }
 }
 
 // relay needs one header-fetch to learn the real stream link
-async function relayStreamUrl(server, id) {
+async function resolveRelayStreamUrl(server, id) {
   try {
-    const r = await get(`${server}/s/${encodeURIComponent(id)}?q=flac`, { timeoutMs: 6000 });
+    const r = await get(`${server}/s/${encodeURIComponent(id)}?q=flac`, { timeoutMs: 6000, retries: 1 });
     const link = r.headers.get("x-relay-stream");
     if (r.ok && link && link.startsWith("http")) { markUp(server); return link; }
   } catch { /* fall through */ }
@@ -119,55 +262,290 @@ async function relayStreamUrl(server, id) {
   return null;
 }
 
+async function relayStreamUrl(server, id) {
+  return cachedSearch(
+    `stream:relay:${server}:${id}`,
+    () => resolveRelayStreamUrl(server, id),
+    60 * 1000,
+    5 * 1000
+  );
+}
+
+// ---------- ranking ----------
+
+const SOURCE_BONUS = { instable: 10, qobuz: 10, mono: 9, z: 6, ia: 2 };
+const VERSION_WORDS = ["live", "remix", "sped up", "slowed", "nightcore", "karaoke", "instrumental", "cover"];
+
+function tokenOverlap(queryTokens, value) {
+  const tokens = new Set(normText(value).split(" ").filter(Boolean));
+  if (!tokens.size || !queryTokens.length) return 0;
+  return queryTokens.filter((token) => tokens.has(token)).length / queryTokens.length;
+}
+
+function coreTitle(value) {
+  return normText(String(value || "")
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+    .replace(/\b(?:feat|ft|featuring)\b.*$/i, " "));
+}
+
+function matchScore(query, track, index = 0) {
+  const q = normText(query);
+  const title = coreTitle(track.title);
+  const fullTitle = normText(track.title);
+  const artist = normText(track.artist);
+  const album = normText(track.album);
+  const queryTokens = [...new Set(q.split(" ").filter(Boolean))];
+  const titleTokens = [...new Set(title.split(" ").filter(Boolean))];
+  let score = SOURCE_BONUS[track._src] || 0;
+
+  if (title && q === title) score += 120;
+  else if (title && q.includes(title)) score += 82;
+  else if (title && title.includes(q)) score += 68;
+  if (titleTokens.length) {
+    score += titleTokens.filter((token) => queryTokens.includes(token)).length / titleTokens.length * 45;
+  }
+
+  if (artist && q.includes(artist)) score += 34;
+  score += tokenOverlap(queryTokens, artist) * 18;
+  if (album && q.includes(album)) score += 10;
+  if (artist && title && (q === `${artist} ${title}` || q === `${title} ${artist}`)) score += 60;
+  // Some catalogues swap artist/title metadata. An "artist" that is just
+  // the song title is not evidence for the requested artist.
+  if (artist && artist === title) score -= 45;
+
+  for (const word of VERSION_WORDS) {
+    if (fullTitle.includes(word) && !q.includes(word)) score -= 24;
+  }
+  if (track.album) score += 2;
+  if (track.duration) score += 2;
+  if (track.isrc) score += 3;
+  return score - index * 1.25;
+}
+
+function duplicateMatch(a, b) {
+  const aIsrc = String(a.isrc || "").replace(/[^a-z0-9]/gi, "").toUpperCase();
+  const bIsrc = String(b.isrc || "").replace(/[^a-z0-9]/gi, "").toUpperCase();
+  if (aIsrc.length >= 10 && aIsrc === bIsrc) return true;
+  if (normText(a.title) !== normText(b.title)) return false;
+  if (normText(a.artist) !== normText(b.artist)) return false;
+  if (a.duration && b.duration) return Math.abs(a.duration - b.duration) <= 2;
+  return Boolean(a.album && b.album && normText(a.album) === normText(b.album));
+}
+
+function dedupeBest(groups) {
+  const kept = [];
+  for (const group of groups) {
+    for (const track of group) {
+      const at = kept.findIndex((candidate) => duplicateMatch(candidate, track));
+      if (at < 0) {
+        kept.push(track);
+        continue;
+      }
+      const current = kept[at];
+      const winner = (track._score || 0) > (current._score || 0) ? track : current;
+      const loser = winner === track ? current : track;
+      // Keep the better stream, but do not throw away useful metadata that
+      // only the duplicate source supplied. Mochy's matcher uses it.
+      for (const field of ["artist", "album", "duration", "isrc", "_bitDepth", "_sampleRate"]) {
+        if (!winner[field] && loser[field]) winner[field] = loser[field];
+      }
+      kept[at] = winner;
+    }
+  }
+  return kept;
+}
+
+function rankAndInterleave(groups, query) {
+  const scoredGroups = groups
+    .map((group) => group
+      .map((track, index) => ({ ...track, _score: matchScore(query, track, index) }))
+      .sort((a, b) => b._score - a._score))
+    .filter((group) => group.length)
+    .map((group) => {
+      // Fairness is not a quota for junk. A source only keeps candidates
+      // that are at least plausibly the song Mochy asked for.
+      const floor = Math.max(45, group[0]._score * 0.45);
+      const kept = group.filter((track) => track._score >= floor);
+      return kept.length ? kept : group.slice(0, 1);
+    });
+
+  const unique = new Set(dedupeBest(scoredGroups));
+  const queues = scoredGroups
+    .map((group) => group.filter((track) => unique.has(track)))
+    .filter((group) => group.length)
+    .sort((a, b) => b[0]._score - a[0]._score);
+
+  // One result from each source per round. The strongest source leads, but
+  // Monochrome/Instable can no longer fill the whole answer before Muzo or
+  // Archive.org gets a chance to be seen by Mochy's matcher.
+  const out = [];
+  for (let round = 0; out.length < RESULT_LIMIT; round++) {
+    let added = false;
+    for (const queue of queues) {
+      if (queue[round]) {
+        out.push(queue[round]);
+        added = true;
+        if (out.length >= RESULT_LIMIT) break;
+      }
+    }
+    if (!added) break;
+  }
+  return out;
+}
+
 // ---------- Archive.org (free, legal FLAC; limited catalog) ----------
 
-async function searchArchive(q) {
-  // User text goes inside title:(...) / creator:(...) groups, so strip
-  // query-syntax characters that could break the parse.
+function archiveFileTitle(file) {
+  let title = String(file.title || "").trim();
+  if (!title) {
+    title = String(file.name || "")
+      .split("/")
+      .pop()
+      .replace(/\.flac$/i, "")
+      .replace(/[_]+/g, " ")
+      .replace(/^\d{1,3}[\s.-]+/, "")
+      .trim();
+  }
+  return title
+    .replace(/^(?:24|16)[-\s]?bit\s*\/\s*\d+(?:\.\d+)?\s*k?hz\s*[-–—]\s*/i, "")
+    .replace(/^\d{1,3}[\s.-]+(?=[A-Za-z])/, "")
+    .trim();
+}
+
+function archiveAudioSpec(file) {
+  const text = `${file.format || ""} ${file.title || ""} ${file.name || ""}`.toLowerCase();
+  const bitMatch = text.match(/\b(16|24)[-\s]?bit\b/) || text.match(/\b(16|24)[-/](?:44|48|88|96|176|192)\b/);
+  const rateMatch = text.match(/\b(44\.1|48|88\.2|96|176\.4|192)\s*k?hz\b/)
+    || text.match(/\b(?:16|24)[-/](44|48|88|96|176|192)\b/);
+  return {
+    bitDepth: bitMatch ? Number(bitMatch[1]) : null,
+    sampleRate: rateMatch ? Math.round(Number(rateMatch[1]) * 1000) : null,
+  };
+}
+
+function archiveFormatScore(track, quality) {
+  const bits = track._bitDepth || 16;
+  const rate = track._sampleRate || 44100;
+  if (quality === "hires") return bits * 100000 + rate;
+  if (quality === "lossless") return -Math.abs(bits - 16) * 100000 - Math.abs(rate - 44100);
+  return -(Number(track._size) || bits * rate);
+}
+
+async function searchArchive(q, quality = "hires") {
+  // User text goes inside field groups, so strip query-syntax characters
+  // that could break the parse.
   const safe = q.replace(/[():"\\]/g, " ").replace(/\s+/g, " ").trim();
   if (!safe) return [];
   const rows = "fl[]=identifier,title,creator&rows=8&page=1&sort%5B%5D=downloads+desc&output=json";
   const search = async (query) => {
     const r = await get(
       `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}&${rows}`,
-      { timeoutMs: 10000 }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2" } }
     );
-    return (r.body && r.body.response && r.body.response.docs) || [];
+    const docs = (r.body && r.body.response && r.body.response.docs) || [];
+    if (docs.length) {
+      noteProvider("archive", { status: r.status, docs: docs.length, via: "advancedsearch" });
+      return docs;
+    }
+    // Archive.org's advancedsearch endpoint returns 400 to some datacenter
+    // IPs (verified from Vercel) while the scrape API answers normally.
+    const scrape = await get(
+      `https://archive.org/services/search/v1/scrape?q=${encodeURIComponent(query)}`
+        + "&fields=identifier,title,creator,downloads&count=100&sorts=downloads%20desc",
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2" } }
+    );
+    const items = (scrape.body && scrape.body.items) || [];
+    noteProvider("archive", {
+      status: scrape.status,
+      docs: items.length,
+      via: "scrape",
+      ...(scrape.status >= 400 ? { detail: scrape.text.slice(0, 160) } : {}),
+    });
+    return items.slice(0, 8);
   };
   try {
-    // Primary: title/creator match + FLAC-only, most-downloaded first.
+    // Description matters: a live show's item title rarely names the song,
+    // but its setlist usually does. The per-file ranking below then finds
+    // the actual track inside the item instead of returning file one.
     let docs = await search(
-      `(title:(${safe}) OR creator:(${safe})) AND mediatype:audio AND format:Flac`
+      `(title:(${safe}) OR creator:(${safe}) OR description:(${safe})) AND mediatype:audio AND format:Flac`
     );
-    // Fallback: the old unfielded query, for terms that only appear in
-    // descriptions / track lists (e.g. a song title inside a live show).
-    if (!docs.length) docs = await search(`${safe} AND mediatype:audio`);
+    if (!docs.length) docs = await search(`${safe} AND mediatype:audio AND format:Flac`);
     if (!docs.length) return [];
+
     const metas = await Promise.allSettled(
-      docs.slice(0, 5).map(async (d) => {
-        const m = await get(`https://archive.org/metadata/${d.identifier}`, { timeoutMs: 10000 });
-        return { doc: d, meta: m.body };
+      docs.slice(0, 5).map(async (doc, itemIndex) => {
+        const m = await get(
+          `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
+          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2" } }
+        );
+        return { doc, meta: m.body, itemIndex };
       })
     );
-    const out = [];
-    for (const s of metas) {
-      if (s.status !== "fulfilled" || !s.value.meta) continue;
-      const { doc, meta } = s.value;
-      const files = meta.files || [];
-      const flac = files.find((f) => f.name && f.name.toLowerCase().endsWith(".flac"));
-      if (!flac) continue;
-      const identifier = doc.identifier;
-      out.push({
-        id: encId(["i", identifier, flac.name]),
-        title: doc.title || identifier,
-        artist: Array.isArray(doc.creator) ? doc.creator.join(", ") : (doc.creator || "Unknown artist"),
-        album: null, duration: null, isrc: null,
-        streamURL: `https://archive.org/download/${identifier}/${encodeURIComponent(flac.name)}`,
-        _src: "ia",
-      });
+
+    const candidates = [];
+    for (const settled of metas) {
+      if (settled.status !== "fulfilled" || !settled.value.meta) continue;
+      const { doc, meta, itemIndex } = settled.value;
+      const metadata = meta.metadata || {};
+      const itemArtist = artistNames(metadata.artist)
+        || (Array.isArray(doc.creator) ? doc.creator.join(", ") : doc.creator)
+        || "Unknown artist";
+      const itemAlbum = albumName(metadata.album) || doc.title || metadata.title || null;
+      const byTrack = new Map();
+
+      for (const file of meta.files || []) {
+        if (!file.name || !file.name.toLowerCase().endsWith(".flac")) continue;
+        if (/\b(sample|preview)\b/i.test(file.name)) continue;
+        const spec = archiveAudioSpec(file);
+        const title = archiveFileTitle(file) || doc.title || doc.identifier;
+        const track = {
+          id: encId([
+            "i",
+            doc.identifier,
+            file.name,
+            spec.bitDepth ? String(spec.bitDepth) : "",
+            spec.sampleRate ? String(spec.sampleRate) : "",
+          ]),
+          title,
+          artist: artistNames(file.artist) || artistNames(file.creator) || itemArtist,
+          album: albumName(file.album) || itemAlbum,
+          duration: durationSeconds(file.length),
+          isrc: file.isrc || null,
+          streamURL: `https://archive.org/download/${encodeURIComponent(doc.identifier)}/${
+            file.name.split("/").map(encodeURIComponent).join("/")
+          }`,
+          _src: "ia",
+          _bitDepth: spec.bitDepth,
+          _sampleRate: spec.sampleRate,
+          _size: Number(file.size) || null,
+          _itemIndex: itemIndex,
+          _trackNo: Number(file.track) || null,
+        };
+        if (track.duration && track.duration > 5400) continue;
+        track._archiveScore = matchScore(q, track, itemIndex) + (5 - itemIndex) * 3;
+
+        // The same recording often exists as 16-bit and 24-bit files.
+        // Keep one, chosen for the quality Mochy asked for.
+        const key = `${normText(track.title)}|${normText(track.artist)}|${track.duration || track._trackNo || ""}`;
+        const current = byTrack.get(key);
+        if (!current || archiveFormatScore(track, quality) > archiveFormatScore(current, quality)) {
+          byTrack.set(key, track);
+        }
+      }
+      candidates.push(...byTrack.values());
     }
-    return out;
-  } catch { return []; }
+
+    noteProvider("archive", { docs: docs.length, candidates: candidates.length });
+    return candidates
+      .sort((a, b) => b._archiveScore - a._archiveScore
+        || a._itemIndex - b._itemIndex
+        || (a._trackNo || 999) - (b._trackNo || 999))
+      .slice(0, 24);
+  } catch (error) {
+    noteProvider("archive", { error: String(error && error.name || error), candidates: 0 });
+    return [];
+  }
 }
 
 // ---------- Instable (live Qobuz source, no account) ----------
@@ -176,11 +554,16 @@ async function searchArchive(q) {
 const INSTABLE_BASE = "https://instable.arcod.xyz";
 
 function normInstableItem(t) {
-  if (t.id == null || !t.title) return null;
-  const performer = (t.performer && t.performer.name) || "";
-  return { id: String(t.id), title: t.title, artist: performer,
-           album: (t.album && t.album.title) || null,
-           duration: t.duration || null, isrc: t.isrc || null };
+  if (t.id == null || !t.title || t.streamable === false) return null;
+  const performer = artistNames(t.performer) || artistNames(t.artists) || artistNames(t.artist);
+  return { id: String(t.id), title: titleWithVersion(t), artist: performer,
+           album: albumName(t.album),
+           duration: durationSeconds(t.duration ?? t.durationSeconds),
+           isrc: t.isrc || null,
+           _bitDepth: t.maximum_bit_depth || t.maximumBitDepth || t.bitDepth || null,
+           _sampleRate: t.maximum_sampling_rate
+             ? Math.round(t.maximum_sampling_rate * 1000)
+             : (t.sampleRate || null) };
 }
 
 async function searchInstable(q) {
@@ -188,22 +571,49 @@ async function searchInstable(q) {
     // Dec 2026: the gateway 401s without an Authorization header, but any
     // non-empty value passes (never validated). Dummy value, no secret.
     const r = await get(`${INSTABLE_BASE}/api/search?q=${encodeURIComponent(q)}`,
-      { timeoutMs: 10000, headers: { Authorization: "Bearer instable-public" } });
-    if (!r.ok || !r.body || r.body.success !== true) return [];
+      { timeoutMs: 10000, retries: 1, headers: { Authorization: "Bearer instable-public" } });
+    if (!r.ok || !r.body || r.body.success !== true) {
+      noteProvider("instable", { status: r.status, count: 0 });
+      return [];
+    }
     const items = (((r.body.data || {}).tracks || {}).items) || [];
-    return items.map(normInstableItem).filter(Boolean)
+    noteProvider("instable", { status: r.status, count: items.length });
+    return items.slice(0, SEARCH_LIMIT).map(normInstableItem).filter(Boolean)
       .map((t) => ({ ...t, _src: "instable" }));
-  } catch { return []; }
+  } catch (error) {
+    noteProvider("instable", { error: String(error && error.name || error), count: 0 });
+    return [];
+  }
 }
 
-async function instableStreamUrl(trackId, quality) {
-  const qid = quality === "high" ? "5" : "27";
-  try {
-    const r = await get(`${INSTABLE_BASE}/api/player/stream/${encodeURIComponent(trackId)}?quality=${qid}`,
-      { timeoutMs: 12000, headers: { Authorization: "Bearer instable-public" } });
-    if (r.ok && r.body && typeof r.body.url === "string" && r.body.url.startsWith("https://")) return r.body.url;
-  } catch { /* fall through */ }
+async function resolveInstableStream(trackId, quality) {
+  const chain = quality === "high" ? [5, 6]
+    : quality === "lossless" ? [6, 7, 27]
+    : [27, 7, 6];
+  for (const qid of chain) {
+    try {
+      const r = await get(`${INSTABLE_BASE}/api/player/stream/${encodeURIComponent(trackId)}?quality=${qid}`,
+        { timeoutMs: 12000, headers: { Authorization: "Bearer instable-public" } });
+      if (r.ok && r.body && typeof r.body.url === "string" && r.body.url.startsWith("https://")
+          && r.body.sample !== true) {
+        return {
+          url: r.body.url,
+          formatId: Number(r.body.quality) || qid,
+          mimeType: r.body.mimeType || r.body.mime_type || null,
+        };
+      }
+    } catch { /* try the next quality */ }
+  }
   return null;
+}
+
+async function instableStream(trackId, quality) {
+  return cachedSearch(
+    `stream:instable:${trackId}:${quality}`,
+    () => resolveInstableStream(trackId, quality),
+    60 * 1000,
+    5 * 1000
+  );
 }
 
 // ---------- Muzo Data (https://data.kouzu.in) ----------
@@ -227,16 +637,14 @@ function normMuzoItem(t) {
   // `thumbnails[]`. Album/duration are NOT documented search fields, so
   // parse them only when present in any of the documented shapes.
   if (!t || t.id == null || !t.title) return null;
-  if (t.type && t.type !== "song" && t.type !== "video") return null;
-  const artists = Array.isArray(t.artists)
-    ? t.artists.map((a) => a && a.name).filter(Boolean).join(", ")
-    : (typeof t.artist === "string" ? t.artist : "");
-  const album = t.album && typeof t.album === "object" ? (t.album.name || null)
-    : (typeof t.album === "string" ? t.album : null);
-  const duration = typeof t.durationSeconds === "number" ? t.durationSeconds
-    : (typeof t.duration === "number" ? t.duration : null);
-  return { id: String(t.id), title: t.title, artist: artists,
-           album, duration, isrc: t.isrc || null };
+  // The search is already filtered to songs; a typed video row is exactly
+  // the kind of near-match that can poison Mochy's matcher.
+  if (t.type && t.type !== "song") return null;
+  return { id: String(t.id), title: t.title,
+           artist: artistNames(t.artists) || artistNames(t.artist),
+           album: albumName(t.album),
+           duration: durationSeconds(t.durationSeconds ?? t.duration ?? t.durationText ?? t.lengthText),
+           isrc: t.isrc || null, _bitDepth: 16, _sampleRate: 44100 };
 }
 
 async function searchMuzo(q, env) {
@@ -246,10 +654,17 @@ async function searchMuzo(q, env) {
     const r = await get(
       `${MUZO_BASE}/api/v1/ytm/search?q=${encodeURIComponent(q)}&filter=songs&limit=10`,
       { timeoutMs: 10000, headers: { "X-API-Key": key } });
-    if (!r.ok || !r.body || !Array.isArray(r.body.items)) return [];
-    return r.body.items.map(normMuzoItem).filter(Boolean)
+    if (!r.ok || !r.body || !Array.isArray(r.body.items)) {
+      noteProvider("muzo", { status: r.status, count: 0 });
+      return [];
+    }
+    noteProvider("muzo", { status: r.status, count: r.body.items.length });
+    return r.body.items.slice(0, SEARCH_LIMIT).map(normMuzoItem).filter(Boolean)
       .map((t) => ({ ...t, _src: "z" }));
-  } catch { return []; }
+  } catch (error) {
+    noteProvider("muzo", { error: String(error && error.name || error), count: 0 });
+    return [];
+  }
 }
 
 // Resolve the FLAC URL for one videoId (1 credit). Accepts both documented
@@ -261,7 +676,7 @@ async function muzoLosslessUrl(videoId, env) {
     const r = await get(
       `${MUZO_BASE}/api/v1/stream/lossless?id=${encodeURIComponent(videoId)}`,
       { timeoutMs: 12000, headers: { "X-API-Key": key } });
-    if (!r.ok || !r.body) return null;
+    if (!r.ok || !r.body || r.body.sample === true || r.body.preview === true) return null;
     const b = r.body;
     const u = (typeof b.url === "string" && b.url)
       || (Array.isArray(b.urls) && b.urls[0])
@@ -293,9 +708,99 @@ async function handleMuzoPlay(videoId, request, env) {
   } catch { return json({ error: "not found" }, 404); }
 }
 
+// ---------- ArchivePool Qobuz instance discovery (optional) ----------
+// Dormant unless ARCHIVEPOOL_READ_KEY is configured. ArchivePool's public
+// status showed no live Qobuz instances on 2026-12-07, so this adds no
+// latency or behaviour today; if the pool gains instances later, Ultima can
+// discover them without another code change. Account credentials from the
+// pool are deliberately not used.
+function archivePoolKey(env) {
+  return (env.ARCHIVEPOOL_READ_KEY || "").trim() || null;
+}
+
+async function discoverQobuzInstances(env) {
+  const key = archivePoolKey(env);
+  if (!key) return [];
+  const base = (env.ARCHIVEPOOL_URL || "https://archivepool.vercel.app").replace(/\/+$/, "");
+  return cachedSearch(`discovery:qobuz:${base}`, async () => {
+    try {
+      const r = await get(`${base}/api/discovery/qobuz`, {
+        timeoutMs: 6000,
+        retries: 1,
+        headers: { Authorization: `Bearer ${key}` },
+      });
+      if (!r.ok || !r.body) return [];
+      const urls = [...(r.body.streaming || []), ...(r.body.api || [])]
+        .filter((url) => typeof url === "string" && url.startsWith("https://"))
+        .map((url) => url.replace(/\/+$/, ""));
+      return [...new Set(urls)].slice(0, 3);
+    } catch { return []; }
+  }, DISCOVERY_CACHE_TTL_MS, 10 * 60 * 1000);
+}
+
+function normQobuzItem(t) {
+  if (t.id == null || !t.title || t.streamable === false) return null;
+  return { id: String(t.id), title: titleWithVersion(t),
+           artist: artistNames(t.performer) || artistNames(t.artists) || artistNames(t.artist),
+           album: albumName(t.album),
+           duration: durationSeconds(t.duration ?? t.durationSeconds),
+           isrc: t.isrc || null,
+           _bitDepth: t.maximum_bit_depth || null,
+           _sampleRate: t.maximum_sampling_rate ? Math.round(t.maximum_sampling_rate * 1000) : null };
+}
+
+async function searchQobuzInstance(instance, q) {
+  if (cooled(instance)) return [];
+  try {
+    const r = await get(`${instance}/api/get-music?q=${encodeURIComponent(q)}&offset=0`, { retries: 1 });
+    if (!r.ok || !r.body) { markDown(instance); return []; }
+    const items = (r.body.tracks && r.body.tracks.items)
+      || (r.body.data && r.body.data.tracks && r.body.data.tracks.items) || [];
+    if (!Array.isArray(items)) { markDown(instance); return []; }
+    markUp(instance);
+    return items.slice(0, SEARCH_LIMIT).map(normQobuzItem).filter(Boolean)
+      .map((t) => ({ ...t, _src: "qobuz", _server: instance }));
+  } catch { markDown(instance); return []; }
+}
+
+async function resolveQobuzInstanceStream(instance, trackId, quality) {
+  const chain = quality === "high" ? [5, 6]
+    : quality === "lossless" ? [6, 7, 27]
+    : [27, 7, 6];
+  for (const formatId of chain) {
+    try {
+      const r = await get(
+        `${instance}/api/download-music?track_id=${encodeURIComponent(trackId)}&quality=${formatId}`,
+        { timeoutMs: 10000, retries: 1 }
+      );
+      const body = r.body && r.body.data && typeof r.body.data === "object" ? r.body.data : r.body;
+      if (r.ok && body && typeof body.url === "string" && body.url.startsWith("http")
+          && body.sample !== true) {
+        markUp(instance);
+        return { url: body.url, formatId, mimeType: body.mime_type || body.mimeType || null };
+      }
+    } catch { /* try the next quality */ }
+  }
+  markDown(instance);
+  return null;
+}
+
+async function qobuzInstanceStream(instance, trackId, quality) {
+  return cachedSearch(
+    `stream:qobuz:${instance}:${trackId}:${quality}`,
+    () => resolveQobuzInstanceStream(instance, trackId, quality),
+    60 * 1000,
+    5 * 1000
+  );
+}
+
 // ---------- ids ----------
 // f1:m:<serverIdx>:<kind>:<trackId>   monochrome
-// f1:i:<identifier>:<filename>        archive.org (id pre-encoded; streamURL inline)
+// f1:n:<trackId>:x                    instable
+// f1:q:<instance>:x:<trackId>         ArchivePool-discovered Qobuz instance
+// f1:z:<videoId>:x                    Muzo
+// f1:i:<identifier>:<filename>:<bitDepth>:<sampleRate>
+//                                     archive.org (id pre-encoded)
 const encId = (parts) => ["f1", ...parts.map((p) => encodeURIComponent(p))].join(":");
 const decId = (id) => {
   const p = String(id).split(":");
@@ -306,14 +811,19 @@ const decId = (id) => {
 
 // ---------- Mochy endpoints ----------
 
+function configuredSources(env) {
+  const sources = ["Monochrome", "Instable", "Archive.org"];
+  if (muzoKey(env)) sources.push("Muzo Data");
+  if (archivePoolKey(env)) sources.push("ArchivePool discovery");
+  return sources;
+}
+
 function manifest(env) {
   return json({
     id: "ultima",
     name: "Ultima",
     version: MODULE_VERSION,
-    description: muzoKey(env)
-      ? "Free FLAC, no account: community servers + Archive.org + Muzo Data"
-      : "Free FLAC, no account: community servers + Archive.org",
+    description: `Free FLAC, no account: ${configuredSources(env).join(" + ")}`,
     author: "you",
     resources: ["search", "stream"],
     // violet accent, matches the Ultima logo; Mochy applies it while the module is on
@@ -325,94 +835,104 @@ function manifest(env) {
 }
 
 function landingPage(env) {
-  const srcs = ["Archive.org"];
-  if (muzoKey(env)) srcs.push("Muzo Data");
+  const srcs = configuredSources(env);
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">`
     + `<meta name="viewport" content="width=device-width,initial-scale=1">`
     + `<title>Ultima — free FLAC for Mochy-Music</title>`
     + `<style>body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0f0c29;color:#e6e6f0;font-family:system-ui,sans-serif;text-align:center;padding:24px}img{width:180px;height:180px;border-radius:36px;box-shadow:0 12px 48px rgba(139,92,246,.45)}h1{margin:20px 0 8px;font-size:34px;letter-spacing:.5px}p{margin:6px 0;color:#a9a9c4;max-width:420px;line-height:1.5}code{background:#1d1840;padding:3px 8px;border-radius:6px;color:#c4b5fd;font-size:14px}a{color:#8b5cf6}</style></head><body>`
     + `<img src="/logo.png" alt="Ultima logo"><h1>Ultima</h1>`
     + `<p>Free FLAC for Mochy-Music. No account, no subscription.</p>`
-    + `<p>Sources live right now: ${srcs.join(" · ")}.</p>`
+    + `<p>Configured sources: ${srcs.join(" · ")}.</p>`
     + `<p>Add it in Mochy under Settings → Modules → Find more sources:</p>`
     + `<p><code>/manifest.json</code></p></body></html>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
-function dedupe(tracks) {
-  const seen = new Set();
-  return tracks.filter((t) => {
-    const key = (t.isrc || `${t.title}|${t.artist}|${t.duration}`).toLowerCase();
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
 async function handleSearch(url, env) {
   const q = (url.searchParams.get("q") || "").trim();
   if (!q) return json({ tracks: [] });
-  const quality = (url.searchParams.get("quality") || "best").toLowerCase();
+  const quality = normQuality(url.searchParams.get("quality"));
+  const cacheQuery = normText(q);
 
   const monoServers = list(env.MONO_SERVERS);
   const servers = monoServers.length ? monoServers : DEFAULT_MONO;
 
-  const settled = await Promise.allSettled([
-    ...servers.map((s) => searchMonoServer(s, q)),
-    searchArchive(q),
-    searchInstable(q),
-    searchMuzo(q, env),
-  ]);
-  let found = settled.flatMap((s) => (s.status === "fulfilled" ? s.value : []));
+  const jobs = [
+    // All Monochrome servers are one source family for fairness purposes.
+    Promise.allSettled(servers.map((server) => cachedSearch(
+      `mono:${server}:${cacheQuery}`,
+      () => searchMonoServer(server, q)
+    ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])),
+    cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality)),
+    cachedSearch(`instable:${cacheQuery}`, () => searchInstable(q)),
+    cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
+  ];
+  const qobuzInstances = await discoverQobuzInstances(env);
+  if (qobuzInstances.length) {
+    jobs.push(Promise.allSettled(qobuzInstances.map((instance) => cachedSearch(
+      `qobuz:${instance}:${cacheQuery}`,
+      () => searchQobuzInstance(instance, q)
+    ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])));
+  }
 
-  // inline stream URLs for the top candidates, so Mochy skips /stream calls
-  const top = found.slice(0, 6);
-  await Promise.allSettled(top.map(async (t) => {
+  const settled = await Promise.allSettled(jobs);
+  const groups = settled.map((s) => s.status === "fulfilled" ? s.value : []);
+  const ranked = rankAndInterleave(groups, q);
+
+  // Inline stream URLs for the top candidates, so Mochy skips /stream calls.
+  // Archive.org hi-res files are the exception: leaving streamURL off lets
+  // /stream report bit depth/sample rate, so Mochy can reject a rate the
+  // phone cannot decode instead of playing silence.
+  await Promise.allSettled(ranked.slice(0, INLINE_LIMIT).map(async (t) => {
     if (t._src === "mono" && t._kind === "streamer") {
-      t.streamURL = `${t._server}/track/${encodeURIComponent(t.id)}`; // direct, no call needed
+      t.streamURL = `${t._server}/track/${encodeURIComponent(t.id)}`;
     } else if (t._src === "mono" && t._kind === "relay") {
       const u = await relayStreamUrl(t._server, t.id);
       if (u) t.streamURL = u;
     } else if (t._src === "instable") {
-      const u = await instableStreamUrl(t.id, quality);
-      if (u) t.streamURL = u;
+      const stream = await instableStream(t.id, quality);
+      if (stream) t.streamURL = stream.url;
+    } else if (t._src === "qobuz") {
+      const stream = await qobuzInstanceStream(t._server, t.id, quality);
+      if (stream) t.streamURL = stream.url;
+    } else if (t._src === "ia" && (t._sampleRate || 44100) > 48000) {
+      delete t.streamURL;
     }
   }));
 
-  const tracks = dedupe(found).slice(0, 10).map((t, i) => {
-    // archive.org items already carry their final id + streamURL
-    if (t._src === "ia") {
-      const out = { id: t.id, title: t.title, artist: t.artist, album: t.album,
-                    duration: t.duration, isrc: t.isrc };
-      if (t.streamURL) out.streamURL = t.streamURL;
-      return out;
-    }
-    if (t._src === "instable") {
-      const out = { id: encId(["n", t.id, "x"]), title: t.title, artist: t.artist,
-                    album: t.album, duration: t.duration, isrc: t.isrc };
-      if (t.streamURL) out.streamURL = t.streamURL;
-      return out;
-    }
-    if (t._src === "z") {
-      const out = { id: encId(["z", t.id, "x"]), title: t.title, artist: t.artist,
-                    album: t.album, duration: t.duration, isrc: t.isrc };
-      // no streamURL here on purpose: resolved lazily on /stream (1 credit)
-      return out;
-    }
-    const srvIdx = servers.indexOf(t._server);
-    const id = encId(["m", String(srvIdx), t._kind === "relay" ? "r" : "s", t.id]);
-    const out = { id, title: t.title, artist: t.artist, album: t.album,
+  // A candidate whose stream we just proved unavailable should not win
+  // Mochy's matcher and then fail playback. Drop it and let the next
+  // source's copy of the song take its place.
+  const playable = ranked.filter((t, index) => index >= INLINE_LIMIT
+    || !["instable", "qobuz"].includes(t._src)
+    && !(t._src === "mono" && t._kind === "relay")
+    || Boolean(t.streamURL));
+
+  const tracks = playable.map((t) => {
+    const out = { title: t.title, artist: t.artist, album: t.album,
                   duration: t.duration, isrc: t.isrc };
-    if (t.streamURL) out.streamURL = t.streamURL;
+    if (t._bitDepth) out.bitDepth = t._bitDepth;
+    if (t._sampleRate) out.sampleRate = t._sampleRate;
+    if (t._src === "ia") out.id = t.id;
+    else if (t._src === "instable") out.id = encId(["n", t.id, "x"]);
+    else if (t._src === "qobuz") out.id = encId(["q", t._server, "x", t.id]);
+    else if (t._src === "z") out.id = encId(["z", t.id, "x"]);
+    else {
+      const srvIdx = servers.indexOf(t._server);
+      out.id = encId(["m", String(srvIdx), t._kind === "relay" ? "r" : "s", t.id]);
+    }
+    // Muzo stays lazy on purpose: resolving here would spend a credit for
+    // every search hit instead of only for the track actually played.
+    if (t.streamURL && t._src !== "z") out.streamURL = t.streamURL;
     return out;
   });
-  return json({ tracks });
+  return json({ tracks, providers: providerDiagnostics });
 }
 
 async function handleStream(id, url, env) {
   const d = decId(id);
   if (!d) return json({ error: "not found" }, 404);
-  const quality = (url.searchParams.get("quality") || "best").toLowerCase();
+  const quality = normQuality(url.searchParams.get("quality"));
   const monoServers = list(env.MONO_SERVERS);
   const servers = monoServers.length ? monoServers : DEFAULT_MONO;
 
@@ -429,21 +949,32 @@ async function handleStream(id, url, env) {
   }
 
   if (d.src === "i") {
-    // d.a = identifier, d.b = filename
+    // d.a = identifier, d.b = filename, d.trackId = "<bitDepth>:<sampleRate>"
     if (!d.a || !d.b) return json({ error: "not found" }, 404);
+    const [bitDepth, sampleRate] = String(d.trackId || "").split(":").map(Number);
     return json({
-      url: `https://archive.org/download/${d.a}/${encodeURIComponent(d.b)}`,
-      format: "flac", codec: "flac", quality: "LOSSLESS",
+      url: `https://archive.org/download/${encodeURIComponent(d.a)}/${
+        d.b.split("/").map(encodeURIComponent).join("/")
+      }`,
+      format: "flac", codec: "flac",
+      quality: sampleRate > 48000 || bitDepth > 16 ? "HI_RES_LOSSLESS" : "LOSSLESS",
+      ...(bitDepth ? { bitDepth } : {}),
+      ...(sampleRate ? { sampleRate } : {}),
     });
   }
 
-  if (d.src === "n") {
-    // d.a = instable track id (numeric qobuz id)
-    if (!d.a) return json({ error: "not found" }, 404);
-    const u = await instableStreamUrl(d.a, quality);
-    if (!u) return json({ error: "not found" }, 404);
-    return json({ url: u, format: "flac", codec: "flac",
-                  quality: quality === "high" ? "HIGH" : "HI_RES_LOSSLESS" });
+  if (d.src === "n" || d.src === "q") {
+    const stream = d.src === "n"
+      ? (d.a ? await instableStream(d.a, quality) : null)
+      : (d.a && d.trackId ? await qobuzInstanceStream(d.a, d.trackId, quality) : null);
+    if (!stream) return json({ error: "not found" }, 404);
+    const spec = {
+      5: { format: "mp3", codec: "mp3", quality: "HIGH" },
+      6: { format: "flac", codec: "flac", quality: "LOSSLESS", bitDepth: 16, sampleRate: 44100 },
+      7: { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24 },
+      27: { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24 },
+    }[stream.formatId] || { format: "flac", codec: "flac", quality: "LOSSLESS" };
+    return json({ url: stream.url, ...spec });
   }
 
   if (d.src === "z") {
@@ -454,7 +985,8 @@ async function handleStream(id, url, env) {
     if (!u) return json({ error: "not found" }, 404);
     const base = new URL(url.toString());
     return json({ url: `${base.origin}/muzo-play/${encodeURIComponent(d.a)}`,
-                  format: "flac", codec: "flac", quality: "LOSSLESS" });
+                  format: "flac", codec: "flac", quality: "LOSSLESS",
+                  bitDepth: 16, sampleRate: 44100 });
   }
 
   return json({ error: "not found" }, 404);
@@ -471,7 +1003,16 @@ export default {
       if (mp) return await handleMuzoPlay(decodeURIComponent(mp[1]), request, env);
       const m = p.match(/^\/stream\/(.+)$/);
       if (m) return await handleStream(decodeURIComponent(m[1]), url, env);
-      if (p === "/health") return json({ ok: true, module: "ultima", version: MODULE_VERSION });
+      if (p === "/health") {
+        return json({
+          ok: true,
+          module: "ultima",
+          version: MODULE_VERSION,
+          sources: configuredSources(env),
+          cacheEntries: searchCache.size,
+          providers: providerDiagnostics,
+        });
+      }
       if (p === "/") return landingPage(env);
       return json({ error: "not found" }, 404);
     } catch (e) {

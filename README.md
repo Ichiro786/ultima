@@ -20,11 +20,14 @@ https://mochy-freeflac.vercel.app/manifest.json
 | Monochrome (`tracks.monochrome.st`) | Mainstream, FLAC | Live, fragile, no backup |
 | Instable (`instable.arcod.xyz`) | Qobuz catalog, up to 24-bit FLAC | Live; the auth gate is presence-only, a dummy `Authorization` header passes |
 | Muzo Data (`data.kouzu.in`) | YouTube Music search + real 16-bit FLAC resolve, 1 credit per play, 100 free credits/day | Live, needs `MUZO_API_KEY` |
-| Archive.org | Live shows, 78s, netlabels, FLAC | Live |
+| Archive.org | Live shows, 78s, netlabels, FLAC | Live; multi-track items are expanded into individual tracks |
+| ArchivePool discovery | Qobuz instance URLs, when the pool has live ones | Optional and dormant without `ARCHIVEPOOL_READ_KEY`; checked 2026-12-07, the pool had no live Qobuz instances |
 
 Qobuz community instances were removed in v2.1.0: no live free instance exists,
 and Qobuz has banned Qobuz-DL accounts since Oct 2025. The removed code is kept
-in `qobuz-instances-removed.js` in case a live instance ever appears.
+in `qobuz-instances-removed.js`. v2.2.0 can rediscover instances through
+ArchivePool if a read key is configured and live instances return; pooled
+account credentials are deliberately not used.
 
 ## How it works
 
@@ -32,15 +35,23 @@ in `qobuz-instances-removed.js` in case a live instance ever appears.
 module protocol:
 
 - `GET /manifest.json` — id, name, version, resources, look
-- `GET /search?q=` — tracks from every source, deduped by ISRC, capped at 10,
-  stream URLs inlined for the top candidates so Mochy skips `/stream` calls
+- `GET /search?q=` — tracks from every source, relevance-ranked, deduped by
+  ISRC or title/artist/duration, then interleaved so no source fills the whole
+  answer. Capped at 10; stream URLs are inlined for the top candidates so
+  Mochy skips `/stream` calls. Provider searches are cached on a warm
+  instance for 10 minutes, which also avoids repeat Muzo search credits.
 - `GET /stream/{id}?quality=` — resolves a stream URL; Muzo tracks resolve
   lazily here (1 credit) and the audio is proxied server-side so the API key
   never leaves the server
-- `GET /lyrics?title=&artist=&album=&duration=`
 
-IDs are `f1:<src>:<...>:<trackId>` (`m` Monochrome, `n` Instable, `z` Muzo,
-`i` Archive.org).
+IDs are `f1:<src>:<...>:<trackId>` (`m` Monochrome, `n` Instable, `q`
+ArchivePool-discovered Qobuz, `z` Muzo, `i` Archive.org).
+
+Run the mocked provider tests with:
+
+```bash
+node --test worker.test.mjs
+```
 
 ## Deploy
 
@@ -61,6 +72,8 @@ it to plain Node. `wrangler.toml` is the Cloudflare Workers config.
 |---|---|---|
 | `MONO_SERVERS` | No | Comma-separated Monochrome servers; default `https://tracks.monochrome.st` |
 | `MUZO_API_KEY` | No | Muzo Data key (free at https://data.kouzu.in/console, 100 credits/day). Provider is skipped entirely when unset |
+| `ARCHIVEPOOL_READ_KEY` | No | ArchivePool read key. Enables Qobuz instance discovery only; skipped entirely when unset |
+| `ARCHIVEPOOL_URL` | No | ArchivePool base URL; default `https://archivepool.vercel.app` |
 
 ## Notes
 

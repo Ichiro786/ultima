@@ -1,9 +1,8 @@
-# FreeFLAC module: setup
+# Ultima module: setup
 
 A Mochy web module that streams free FLAC with no account: it fans out to
-Monochrome-compatible community servers (Mochy's own free-FLAC ecosystem)
-and Qobuz community instances (the ArchiveTune path), in parallel, and
-returns the best match.
+Monochrome, Instable, Muzo Data and Archive.org in parallel, ranks and
+interleaves the results, and returns the best matches.
 
 ## What you need
 
@@ -35,16 +34,20 @@ Monochrome server URLs come from the Monochrome community (their site and
 Discord list servers; Mochy's own Monochrome page has a Servers section too).
 The worker auto-detects each server's kind (Streamer or Relay).
 
-Qobuz community instances (optional, ArchiveTune-style):
+Muzo Data (optional, but recommended):
 
 ```
-wrangler secret put QOBUZ_INSTANCES
-# e.g. https://instance-one.example,https://instance-two.example
+wrangler secret put MUZO_API_KEY
 ```
 
-Instance URLs circulate in the ArchiveTune / Qobuz-instance community
-(Discords, GitHub). They rot: when one dies the worker cools it down for a
-minute and keeps using the rest, but check your list now and then.
+ArchivePool Qobuz-instance discovery (optional and dormant by default):
+
+```
+wrangler secret put ARCHIVEPOOL_READ_KEY
+```
+
+Only instance URLs are discovered. Ultima does not use pooled account
+credentials.
 
 ## 3. Add it to Mochy
 
@@ -56,6 +59,7 @@ Settings → Modules → Find more sources → paste
 
 ```
 curl https://mochy-qobuz.<you>.workers.dev/manifest.json
+curl https://mochy-qobuz.<you>.workers.dev/health
 curl "https://mochy-qobuz.<you>.workers.dev/search?q=daft%20punk%20get%20lucky"
 ```
 

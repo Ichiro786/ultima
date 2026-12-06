@@ -1,7 +1,7 @@
-// Node adapter for the FreeFLAC Mochy web module (worker.mjs).
+// Node adapter for the Ultima Mochy web module (worker.js).
 // Maps plain Node HTTP requests onto the Worker's `fetch` handler.
 // Run:  PORT=3000 MONO_SERVERS="https://a,https://b" node server.mjs
-import handler from "./worker.mjs";
+import handler from "./worker.js";
 import http from "node:http";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -25,5 +25,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () =>
-  console.log(`freeflac listening on 127.0.0.1:${PORT}`)
+  console.log(`ultima listening on 127.0.0.1:${PORT}`)
 );
