@@ -18,7 +18,7 @@
 //                   optional ArchivePool read key; enables Qobuz instance
 //                   discovery when the pool actually has live instances
 //   ARCHIVEPOOL_URL optional ArchivePool base URL
-const MODULE_VERSION = "2.2.3";
+const MODULE_VERSION = "2.2.4";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
 const PER_CALL_MS = 8000;
 const SEARCH_LIMIT = 10;
@@ -79,7 +79,7 @@ async function get(url, { timeoutMs = PER_CALL_MS, headers = {}, retries = 0 } =
   for (let attempt = 0; ; attempt++) {
     const r = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { "User-Agent": "Ultima/2.2.3", Accept: "application/json", ...headers },
+      headers: { "User-Agent": "Ultima/2.2.4", Accept: "application/json", ...headers },
     });
     const text = await r.text();
     // Retry only an immediate gateway-style failure. Never retry a timeout:
@@ -440,7 +440,7 @@ async function searchArchive(q, quality = "hires") {
   const search = async (query) => {
     const r = await get(
       `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}&${rows}`,
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.3" } }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.4" } }
     );
     const docs = (r.body && r.body.response && r.body.response.docs) || [];
     if (docs.length) {
@@ -452,7 +452,7 @@ async function searchArchive(q, quality = "hires") {
     const scrape = await get(
       `https://archive.org/services/search/v1/scrape?q=${encodeURIComponent(query)}`
         + "&fields=identifier,title,creator,downloads&count=100&sorts=downloads%20desc",
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.3" } }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.4" } }
     );
     const items = (scrape.body && scrape.body.items) || [];
     noteProvider("archive", {
@@ -477,7 +477,7 @@ async function searchArchive(q, quality = "hires") {
       docs.slice(0, 5).map(async (doc, itemIndex) => {
         const m = await get(
           `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
-          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.3" } }
+          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.4" } }
         );
         return { doc, meta: m.body, itemIndex };
       })
@@ -901,7 +901,12 @@ async function handleSearch(url, env) {
     cachedSearch(`instable:${cacheQuery}`, () => searchInstable(q)),
     cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
   ];
-  const qobuzInstances = await discoverQobuzInstances(env);
+  // Discovery must not hold search hostage. If it is slow, skip Qobuz for
+  // this response; the background lookup still populates the warm cache.
+  const qobuzInstances = await Promise.race([
+    discoverQobuzInstances(env),
+    sleep(1200).then(() => []),
+  ]);
   if (qobuzInstances.length) {
     jobs.push(Promise.allSettled(qobuzInstances.map((instance) => cachedSearch(
       `qobuz:${instance}:${cacheQuery}`,
