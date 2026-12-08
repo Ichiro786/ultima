@@ -165,9 +165,9 @@ test("rich fast tier skips slow sources, and warm search cache holds", async () 
   assert.equal(first.body.tracks.length, 10);
 
   const prefixes = new Set(first.body.tracks.map((track) => track.id.split(":")[1]));
-  assert.deepEqual([...prefixes].sort(), ["m", "n"]);
-  assert.equal(counts.archive, 0, "slow tier should not run when fast tier is rich");
-  assert.equal(counts.muzo, 0, "slow tier should not run when fast tier is rich");
+  assert.deepEqual([...prefixes].sort(), ["m", "n", "z"]);
+  assert.equal(counts.archive, 0, "Archive.org (tier 2) should not run when tier 1 is rich");
+  assert.ok(counts.muzo > 0, "Muzo is tier 1 now and should be asked");
   assert.ok(!first.body.tracks.some((track) => track.title === "Artist Live Show"));
 
   const afterFirst = { ...counts };
@@ -176,16 +176,15 @@ test("rich fast tier skips slow sources, and warm search cache holds", async () 
   assert.deepEqual(counts, afterFirst, "repeat search should not call providers again");
 });
 
-test("thin fast tier falls back to Archive.org and Muzo", async () => {
+test("Muzo answers from tier 1 when Monochrome and Instable are empty", async () => {
   resetCounts();
   const { response, body } = await call("/search?q=Artist%20Fallback%20Song%20fallbacktest&quality=best");
   assert.equal(response.status, 200);
   assert.ok(body.tracks.length > 0);
   const prefixes = new Set(body.tracks.map((track) => track.id.split(":")[1]));
-  assert.ok(prefixes.has("i"), "Archive.org should be consulted when fast tier is thin");
-  assert.ok(prefixes.has("z"), "Muzo should be consulted when fast tier is thin");
-  assert.ok(counts.archive > 0);
+  assert.ok(prefixes.has("z"), "Muzo (tier 1) should answer when Monochrome/Instable are empty");
   assert.ok(counts.muzo > 0);
+  assert.equal(counts.archive, 0, "Archive.org (tier 2) should stay out when tier 1 answered");
 });
 
 test("Archive.org chooses 16-bit for lossless and 24-bit for hires", async () => {

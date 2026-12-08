@@ -993,10 +993,11 @@ async function handleSearch(url, env) {
   const monoServers = list(env.MONO_SERVERS);
   const servers = monoServers.length ? monoServers : DEFAULT_MONO;
 
-  // Tier 1 (fast): Monochrome, Instable, ReZen Monochrome. These answer in
-  // well under a second when healthy, so most searches never pay for the
-  // slow tier. Tier 2 (Archive.org metadata fan-out, Muzo, ReZen pools,
-  // ArchivePool Qobuz) only runs when tier 1 is thin.
+  // Tier 1 (fast, always asked): Monochrome, Instable, Muzo, and the ReZen
+  // pools (Monochrome, Tidal, Qobuz, Arcod). These are the primary sources.
+  // Tier 2 is Archive.org alone (plus ArchivePool Qobuz discovery), consulted
+  // only when tier 1 comes back thin or weak: it is the slowest source and
+  // the lowest ranked, so it should never tax a mainstream search.
   const fastJobs = [
     // All Monochrome servers are one source family for fairness purposes.
     Promise.allSettled(servers.map((server) => cachedSearch(
@@ -1004,7 +1005,11 @@ async function handleSearch(url, env) {
       () => searchMonoServer(server, q)
     ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])),
     cachedSearch(`instable:${cacheQuery}`, () => searchInstable(q)),
+    cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
     ...(rezenEnabled("monochrome", env) ? [cachedSearch(`rezen_mono:${cacheQuery}`, () => searchRezenPool("monochrome", q))] : []),
+    ...(rezenEnabled("tidal", env) ? [cachedSearch(`rezen_tidal:${cacheQuery}`, () => searchRezenPool("tidal", q))] : []),
+    ...(rezenEnabled("qobuz", env) ? [cachedSearch(`rezen_qobuz:${cacheQuery}`, () => searchRezenPool("qobuz", q))] : []),
+    ...(rezenEnabled("arcod", env) ? [cachedSearch(`rezen_arcod:${cacheQuery}`, () => searchRezenPool("arcod", q))] : []),
   ];
   let groups = await collectGroups(fastJobs, FAST_DEADLINE_MS, 2);
   let ranked = rankAndInterleave(groups, q);
@@ -1020,10 +1025,6 @@ async function handleSearch(url, env) {
   if (ranked.length < 3 && fastFamilies < 3 && topScore < 100) {
     const slowJobs = [
       cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality)),
-      cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
-      ...(rezenEnabled("tidal", env) ? [cachedSearch(`rezen_tidal:${cacheQuery}`, () => searchRezenPool("tidal", q))] : []),
-      ...(rezenEnabled("qobuz", env) ? [cachedSearch(`rezen_qobuz:${cacheQuery}`, () => searchRezenPool("qobuz", q))] : []),
-      ...(rezenEnabled("arcod", env) ? [cachedSearch(`rezen_arcod:${cacheQuery}`, () => searchRezenPool("arcod", q))] : []),
     ];
     // Discovery must not hold search hostage. If it is slow, skip Qobuz for
     // this response; the background lookup still populates the warm cache.
