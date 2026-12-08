@@ -1011,10 +1011,13 @@ async function handleSearch(url, env) {
 
   // Dedupe collapses the same recording found by several families into one
   // result, so ranked count alone is a bad trigger: three families agreeing
-  // on one song is a rich answer, not a thin one. Run the slow tier only
-  // when few families answered at all.
+  // on one song is a rich answer, not a thin one. At early-exit time a third
+  // family may still be in flight, so also trust a strong exact match: if
+  // the best fast result scores like the song that was asked for, the slow
+  // tier cannot improve the answer enough to justify its latency.
   const fastFamilies = groups.filter((group) => group.length > 0).length;
-  if (ranked.length < 3 && fastFamilies < 3) {
+  const topScore = ranked.reduce((max, t) => Math.max(max, t._score || 0), 0);
+  if (ranked.length < 3 && fastFamilies < 3 && topScore < 100) {
     const slowJobs = [
       cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality)),
       cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
