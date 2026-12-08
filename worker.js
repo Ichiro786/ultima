@@ -1023,7 +1023,12 @@ async function handleSearch(url, env) {
   let groups = await collectGroups(fastJobs, FAST_DEADLINE_MS, 2);
   let ranked = rankAndInterleave(groups, q);
 
-  if (ranked.length < 3) {
+  // Dedupe collapses the same recording found by several families into one
+  // result, so ranked count alone is a bad trigger: three families agreeing
+  // on one song is a rich answer, not a thin one. Run the slow tier only
+  // when few families answered at all.
+  const fastFamilies = groups.filter((group) => group.length > 0).length;
+  if (ranked.length < 3 && fastFamilies < 3) {
     const slowJobs = [
       cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality)),
       cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
