@@ -18,7 +18,7 @@
 //                   optional ArchivePool read key; enables Qobuz instance
 //                   discovery when the pool actually has live instances
 //   ARCHIVEPOOL_URL optional ArchivePool base URL
-const MODULE_VERSION = "2.2.4";
+const MODULE_VERSION = "2.2.5";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
 const PER_CALL_MS = 8000;
 const SEARCH_LIMIT = 10;
@@ -79,7 +79,7 @@ async function get(url, { timeoutMs = PER_CALL_MS, headers = {}, retries = 0 } =
   for (let attempt = 0; ; attempt++) {
     const r = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { "User-Agent": "Ultima/2.2.4", Accept: "application/json", ...headers },
+      headers: { "User-Agent": "Ultima/2.2.5", Accept: "application/json", ...headers },
     });
     const text = await r.text();
     // Retry only an immediate gateway-style failure. Never retry a timeout:
@@ -440,7 +440,7 @@ async function searchArchive(q, quality = "hires") {
   const search = async (query) => {
     const r = await get(
       `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}&${rows}`,
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.4" } }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.5" } }
     );
     const docs = (r.body && r.body.response && r.body.response.docs) || [];
     if (docs.length) {
@@ -452,7 +452,7 @@ async function searchArchive(q, quality = "hires") {
     const scrape = await get(
       `https://archive.org/services/search/v1/scrape?q=${encodeURIComponent(query)}`
         + "&fields=identifier,title,creator,downloads&count=100&sorts=downloads%20desc",
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.4" } }
+      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.5" } }
     );
     const items = (scrape.body && scrape.body.items) || [];
     noteProvider("archive", {
@@ -477,7 +477,7 @@ async function searchArchive(q, quality = "hires") {
       docs.slice(0, 5).map(async (doc, itemIndex) => {
         const m = await get(
           `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
-          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.4" } }
+          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.5" } }
         );
         return { doc, meta: m.body, itemIndex };
       })
@@ -836,12 +836,25 @@ function manifest(env) {
     name: "Ultima",
     version: MODULE_VERSION,
     description: `Free FLAC, no account: ${configuredSources(env).join(" + ")}`,
-    author: "you",
+    author: "Ichiro786",
+    icon: "/logo.png",
     resources: ["search", "stream"],
+    flairs: ["Lossless", "FLAC", "No account"],
     // violet accent, matches the Ultima logo; Mochy applies it while the module is on
     look: { accentColor: "#8B5CF6" },
     settings: [
-      { key: "quality", default: "best", options: ["best", "hires", "lossless", "high"] },
+      {
+        key: "quality",
+        label: "Quality",
+        type: "select",
+        default: "hires",
+        options: [
+          { value: "hires", label: "Hi-Res Lossless", description: "Prefer 24-bit FLAC when available" },
+          { value: "lossless", label: "Lossless", description: "Prefer 16-bit / 44.1 kHz FLAC" },
+          { value: "high", label: "High", description: "Smaller stream when a source offers one" },
+          { value: "low", label: "Low", description: "Smallest stream when a source offers one" },
+        ],
+      },
     ],
   });
 }
