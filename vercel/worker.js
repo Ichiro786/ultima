@@ -29,7 +29,7 @@ const SEARCH_LIMIT = 10;
 const RESULT_LIMIT = 10;
 const INLINE_LIMIT = 4;
 const INLINE_RACE_MS = 800;
-const FAST_DEADLINE_MS = 1400;
+const FAST_DEADLINE_MS = 2000;
 const SLOW_DEADLINE_MS = 2500;
 const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 const EMPTY_CACHE_TTL_MS = 30 * 1000;
@@ -156,27 +156,6 @@ function markUp(url) { cooldowns.delete(url); }
 // Relay:    GET {s}/search?q=&n=            -> { data: [...] }
 //           stream via {s}/s/{id}?q=flac    -> X-Relay-Stream header
 
-async function detectKind(server) {
-  const cached = kinds.get(server);
-  if (cached && cached.expiresAt > Date.now()) return cached.kind;
-  // Race both shapes: a streamer-shaped answer settles the question at once.
-  // allSettled would wait for the slower probe even after one shape matches.
-  const streamerProbe = get(`${server}/search/tracks?q=test&limit=1`, { timeoutMs: 2500 })
-    .then((r) => (r.body && Array.isArray(r.body.tracks) ? "streamer" : null))
-    .catch(() => null);
-  const relayProbe = get(`${server}/search?q=test&n=1`, { timeoutMs: 2500 })
-    .then((r) => (r.body && Array.isArray(r.body.data) ? "relay" : null))
-    .catch(() => null);
-  let kind = await Promise.race([streamerProbe, relayProbe]);
-  if (!kind) kind = await Promise.any([streamerProbe, relayProbe].map((p) => p.then((k) => {
-    if (!k) throw new Error("shape mismatch");
-    return k;
-  }))).catch(() => null);
-  if (kind) kinds.set(server, { kind, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
-  else kinds.delete(server);
-  return kind;
-}
-
 function artistNames(value) {
   if (Array.isArray(value)) {
     return value.map((a) => typeof a === "string" ? a : a && a.name).filter(Boolean).join(", ");
@@ -238,24 +217,31 @@ function normRelayItem(t) {
 
 async function searchMonoServer(server, q) {
   if (cooled(server)) return [];
-  const kind = await detectKind(server);
-  if (!kind) { markDown(server); return []; }
-  try {
-    const r = kind === "streamer"
-      ? await get(`${server}/search/tracks?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`)
-      : await get(`${server}/search?q=${encodeURIComponent(q)}&n=${SEARCH_LIMIT}`);
-    if (!r.ok) { noteProvider("mono", { status: r.status, count: 0 }); markDown(server); return []; }
-    const raw = kind === "streamer" ? (r.body && r.body.tracks) : (r.body && r.body.data);
-    if (!Array.isArray(raw)) { noteProvider("mono", { status: r.status, count: 0 }); markDown(server); return []; }
-    noteProvider("mono", { status: r.status, count: raw.length });
-    markUp(server);
-    const norm = kind === "streamer" ? normStreamerItem : normRelayItem;
-    return raw.map(norm).filter(Boolean).map((t) => ({ ...t, _src: "mono", _server: server, _kind: kind }));
-  } catch (error) {
-    noteProvider("mono", { error: String(error && error.name || error), count: 0 });
-    markDown(server);
-    return [];
+  // Optimistic shape: on a cold isolate, search with the streamer shape
+  // first instead of paying a probe round trip before the real search.
+  // A wrong-shape answer falls through to the relay shape in the same call.
+  const cached = kinds.get(server);
+  const order = cached && cached.expiresAt > Date.now()
+    ? [cached.kind]
+    : ["streamer", "relay"];
+  for (const kind of order) {
+    try {
+      const r = kind === "streamer"
+        ? await get(`${server}/search/tracks?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`)
+        : await get(`${server}/search?q=${encodeURIComponent(q)}&n=${SEARCH_LIMIT}`);
+      const raw = kind === "streamer" ? (r.body && r.body.tracks) : (r.body && r.body.data);
+      if (!r.ok || !Array.isArray(raw)) continue;
+      kinds.set(server, { kind, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
+      noteProvider("mono", { status: r.status, count: raw.length });
+      markUp(server);
+      const norm = kind === "streamer" ? normStreamerItem : normRelayItem;
+      return raw.map(norm).filter(Boolean).map((t) => ({ ...t, _src: "mono", _server: server, _kind: kind }));
+    } catch (error) {
+      noteProvider("mono", { error: String(error && error.name || error), count: 0 });
+    }
   }
+  markDown(server);
+  return [];
 }
 
 // relay needs one header-fetch to learn the real stream link
