@@ -159,22 +159,22 @@ function markUp(url) { cooldowns.delete(url); }
 async function detectKind(server) {
   const cached = kinds.get(server);
   if (cached && cached.expiresAt > Date.now()) return cached.kind;
-  // Probe both shapes in parallel so a cold isolate pays one round trip of
-  // latency, not two sequential ones.
-  const [streamer, relay] = await Promise.allSettled([
-    get(`${server}/search/tracks?q=test&limit=1`, { timeoutMs: 2500 }),
-    get(`${server}/search?q=test&n=1`, { timeoutMs: 2500 }),
-  ]);
-  if (streamer.status === "fulfilled" && streamer.value.body && Array.isArray(streamer.value.body.tracks)) {
-    kinds.set(server, { kind: "streamer", expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
-    return "streamer";
-  }
-  if (relay.status === "fulfilled" && relay.value.body && Array.isArray(relay.value.body.data)) {
-    kinds.set(server, { kind: "relay", expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
-    return "relay";
-  }
-  kinds.delete(server);
-  return null;
+  // Race both shapes: a streamer-shaped answer settles the question at once.
+  // allSettled would wait for the slower probe even after one shape matches.
+  const streamerProbe = get(`${server}/search/tracks?q=test&limit=1`, { timeoutMs: 2500 })
+    .then((r) => (r.body && Array.isArray(r.body.tracks) ? "streamer" : null))
+    .catch(() => null);
+  const relayProbe = get(`${server}/search?q=test&n=1`, { timeoutMs: 2500 })
+    .then((r) => (r.body && Array.isArray(r.body.data) ? "relay" : null))
+    .catch(() => null);
+  let kind = await Promise.race([streamerProbe, relayProbe]);
+  if (!kind) kind = await Promise.any([streamerProbe, relayProbe].map((p) => p.then((k) => {
+    if (!k) throw new Error("shape mismatch");
+    return k;
+  }))).catch(() => null);
+  if (kind) kinds.set(server, { kind, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
+  else kinds.delete(server);
+  return kind;
 }
 
 function artistNames(value) {
