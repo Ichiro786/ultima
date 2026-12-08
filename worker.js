@@ -18,7 +18,11 @@
 //                   optional ArchivePool read key; enables Qobuz instance
 //                   discovery when the pool actually has live instances
 //   ARCHIVEPOOL_URL optional ArchivePool base URL
-const MODULE_VERSION = "2.2.5";
+//   REZEN_TIDAL_ENABLED     enable ReZen Tidal pool (default: true)
+//   REZEN_QOBUZ_ENABLED     enable ReZen Qobuz pool (default: true)
+//   REZEN_ARCOD_ENABLED     enable ReZen Arcod pool (default: true)
+//   REZEN_MONO_ENABLED      enable ReZen Monochrome pool (default: true)
+const MODULE_VERSION = "2.3.0";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
 const PER_CALL_MS = 8000;
 const SEARCH_LIMIT = 10;
@@ -273,7 +277,7 @@ async function relayStreamUrl(server, id) {
 
 // ---------- ranking ----------
 
-const SOURCE_BONUS = { instable: 10, qobuz: 10, mono: 9, z: 6, ia: 2 };
+const SOURCE_BONUS = { instable: 10, qobuz: 10, mono: 9, z: 6, ia: 2, rezen_tidal: 11, rezen_qobuz: 11, rezen_arcod: 10, rezen_mono: 9 };
 const VERSION_WORDS = ["live", "remix", "sped up", "slowed", "nightcore", "karaoke", "instrumental", "cover"];
 
 function tokenOverlap(queryTokens, value) {
@@ -720,6 +724,75 @@ async function handleMuzoPlay(videoId, request, env) {
   } catch { return json({ error: "not found" }, 404); }
 }
 
+// ---------- ReZen pools (Tidal, Qobuz, Arcod, Monochrome) ----------
+// ReZen exposes pooled manifests and search/stream endpoints for several
+// providers. We call their search endpoints directly and resolve streams
+// through their /stream/{id} routes. No auth required; they handle tokens.
+const REZEN_BASE = "https://rezen-lossless.vercel.app";
+
+function rezenEnabled(kind, env) {
+  const key = `REZEN_${kind.toUpperCase()}_ENABLED`;
+  const val = (env[key] || "true").toString().toLowerCase();
+  return val !== "false" && val !== "0";
+}
+
+function normRezenItem(t, src) {
+  if (!t || t.id == null || !t.title) return null;
+  return {
+    id: String(t.id),
+    title: t.title,
+    artist: artistNames(t.artists) || artistNames(t.artist) || "",
+    album: albumName(t.album) || null,
+    duration: durationSeconds(t.duration ?? t.durationSeconds),
+    isrc: t.isrc || null,
+    _bitDepth: t.bitDepth || t.maximumBitDepth || null,
+    _sampleRate: t.sampleRate || t.maximumSampleRate || null,
+    _src: src,
+  };
+}
+
+async function searchRezenPool(kind, q) {
+  const endpoint = `/p/${kind}/search?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`;
+  try {
+    const r = await get(`${REZEN_BASE}${endpoint}`, { timeoutMs: 10000, retries: 1 });
+    if (!r.ok || !r.body || !Array.isArray(r.body.tracks)) {
+      noteProvider(`rezen_${kind}`, { status: r.status, count: 0 });
+      return [];
+    }
+    noteProvider(`rezen_${kind}`, { status: r.status, count: r.body.tracks.length });
+    return r.body.tracks
+      .slice(0, SEARCH_LIMIT)
+      .map((t) => normRezenItem(t, `rezen_${kind}`))
+      .filter(Boolean);
+  } catch (error) {
+    noteProvider(`rezen_${kind}`, { error: String(error && error.name || error), count: 0 });
+    return [];
+  }
+}
+
+async function resolveRezenStream(kind, trackId, quality) {
+  const qParam = quality === "high" ? "high" : quality === "lossless" ? "lossless" : "hires";
+  try {
+    const r = await get(
+      `${REZEN_BASE}/p/${kind}/stream/${encodeURIComponent(trackId)}?quality=${qParam}`,
+      { timeoutMs: 12000, retries: 1 }
+    );
+    if (r.ok && r.body && typeof r.body.url === "string" && r.body.url.startsWith("http")) {
+      return { url: r.body.url, formatId: r.body.quality || 6, mimeType: r.body.mimeType || "audio/flac" };
+    }
+  } catch { /* fall through */ }
+  return null;
+}
+
+async function rezenStream(kind, trackId, quality) {
+  return cachedSearch(
+    `stream:rezen:${kind}:${trackId}:${quality}`,
+    () => resolveRezenStream(kind, trackId, quality),
+    60 * 1000,
+    5 * 1000
+  );
+}
+
 // ---------- ArchivePool Qobuz instance discovery (optional) ----------
 // Dormant unless ARCHIVEPOOL_READ_KEY is configured. ArchivePool's public
 // status showed no live Qobuz instances on 2026-12-07, so this adds no
@@ -813,6 +886,7 @@ async function qobuzInstanceStream(instance, trackId, quality) {
 // f1:z:<videoId>:x                    Muzo
 // f1:i:<identifier>:<filename>:<bitDepth>:<sampleRate>
 //                                     archive.org (id pre-encoded)
+// f1:rezen_<kind>:<trackId>:x         ReZen pools (tidal, qobuz, arcod, monochrome)
 const encId = (parts) => ["f1", ...parts.map((p) => encodeURIComponent(p))].join(":");
 const decId = (id) => {
   const p = String(id).split(":");
@@ -827,6 +901,10 @@ function configuredSources(env) {
   const sources = ["Monochrome", "Instable", "Archive.org"];
   if (muzoKey(env)) sources.push("Muzo Data");
   if (archivePoolKey(env)) sources.push("ArchivePool discovery");
+  if (rezenEnabled("tidal", env)) sources.push("ReZen Tidal");
+  if (rezenEnabled("qobuz", env)) sources.push("ReZen Qobuz");
+  if (rezenEnabled("arcod", env)) sources.push("ReZen Arcod");
+  if (rezenEnabled("monochrome", env)) sources.push("ReZen Monochrome");
   return sources;
 }
 
@@ -913,6 +991,10 @@ async function handleSearch(url, env) {
     cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality)),
     cachedSearch(`instable:${cacheQuery}`, () => searchInstable(q)),
     cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
+    ...(rezenEnabled("tidal", env) ? [cachedSearch(`rezen_tidal:${cacheQuery}`, () => searchRezenPool("tidal", q))] : []),
+    ...(rezenEnabled("qobuz", env) ? [cachedSearch(`rezen_qobuz:${cacheQuery}`, () => searchRezenPool("qobuz", q))] : []),
+    ...(rezenEnabled("arcod", env) ? [cachedSearch(`rezen_arcod:${cacheQuery}`, () => searchRezenPool("arcod", q))] : []),
+    ...(rezenEnabled("monochrome", env) ? [cachedSearch(`rezen_mono:${cacheQuery}`, () => searchRezenPool("monochrome", q))] : []),
   ];
   // Discovery must not hold search hostage. If it is slow, skip Qobuz for
   // this response; the background lookup still populates the warm cache.
@@ -949,6 +1031,11 @@ async function handleSearch(url, env) {
       const stream = await qobuzInstanceStream(t._server, t.id, quality);
       if (stream) t.streamURL = stream.url;
       else t._streamUnavailable = true;
+    } else if (t._src && t._src.startsWith("rezen_")) {
+      const kind = t._src.replace("rezen_", "");
+      const stream = await rezenStream(kind, t.id, quality);
+      if (stream) t.streamURL = stream.url;
+      else t._streamUnavailable = true;
     } else if (t._src === "ia" && (t._sampleRate || 44100) > 48000) {
       delete t.streamURL;
     }
@@ -969,7 +1056,10 @@ async function handleSearch(url, env) {
     else if (t._src === "instable") out.id = encId(["n", t.id, "x"]);
     else if (t._src === "qobuz") out.id = encId(["q", t._server, "x", t.id]);
     else if (t._src === "z") out.id = encId(["z", t.id, "x"]);
-    else {
+    else if (t._src && t._src.startsWith("rezen_")) {
+      const kind = t._src.replace("rezen_", "");
+      out.id = encId([t._src, t.id, "x"]);
+    } else {
       const srvIdx = servers.indexOf(t._server);
       out.id = encId(["m", String(srvIdx), t._kind === "relay" ? "r" : "s", t.id]);
     }
@@ -1019,6 +1109,20 @@ async function handleStream(id, url, env) {
     const stream = d.src === "n"
       ? (d.a ? await instableStream(d.a, quality) : null)
       : (d.a && d.trackId ? await qobuzInstanceStream(d.a, d.trackId, quality) : null);
+    if (!stream) return json({ error: "not found" }, 404);
+    const spec = {
+      5: { format: "mp3", codec: "mp3", quality: "HIGH" },
+      6: { format: "flac", codec: "flac", quality: "LOSSLESS", bitDepth: 16, sampleRate: 44100 },
+      7: { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24 },
+      27: { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24 },
+    }[stream.formatId] || { format: "flac", codec: "flac", quality: "LOSSLESS" };
+    return json({ url: stream.url, ...spec });
+  }
+
+  if (d.src && d.src.startsWith("rezen_")) {
+    const kind = d.src.replace("rezen_", "");
+    if (!d.a) return json({ error: "not found" }, 404);
+    const stream = await rezenStream(kind, d.a, quality);
     if (!stream) return json({ error: "not found" }, 404);
     const spec = {
       5: { format: "mp3", codec: "mp3", quality: "HIGH" },
