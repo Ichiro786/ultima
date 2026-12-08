@@ -22,7 +22,7 @@
 //   REZEN_QOBUZ_ENABLED     enable ReZen Qobuz pool (default: true)
 //   REZEN_ARCOD_ENABLED     enable ReZen Arcod pool (default: true)
 //   REZEN_MONO_ENABLED      enable ReZen Monochrome pool (default: true)
-const MODULE_VERSION = "2.4.0";
+const MODULE_VERSION = "2.4.1";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
 const PER_CALL_MS = 4000;
 const SEARCH_LIMIT = 10;
