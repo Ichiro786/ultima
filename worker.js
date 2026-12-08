@@ -22,12 +22,15 @@
 //   REZEN_QOBUZ_ENABLED     enable ReZen Qobuz pool (default: true)
 //   REZEN_ARCOD_ENABLED     enable ReZen Arcod pool (default: true)
 //   REZEN_MONO_ENABLED      enable ReZen Monochrome pool (default: true)
-const MODULE_VERSION = "2.3.0";
+const MODULE_VERSION = "2.4.0";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
-const PER_CALL_MS = 8000;
+const PER_CALL_MS = 4000;
 const SEARCH_LIMIT = 10;
 const RESULT_LIMIT = 10;
-const INLINE_LIMIT = 8;
+const INLINE_LIMIT = 4;
+const INLINE_RACE_MS = 800;
+const FAST_DEADLINE_MS = 1400;
+const SLOW_DEADLINE_MS = 2500;
 const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 const EMPTY_CACHE_TTL_MS = 30 * 1000;
 const DISCOVERY_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -48,10 +51,10 @@ function noteProvider(name, details) {
   providerDiagnostics[name] = { ...details, at: new Date().toISOString() };
 }
 
-const json = (body, status = 200) =>
+const json = (body, status = 200, extraHeaders = {}) =>
   new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
   });
 
 const list = (v) => (v || "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
@@ -83,7 +86,7 @@ async function get(url, { timeoutMs = PER_CALL_MS, headers = {}, retries = 0 } =
   for (let attempt = 0; ; attempt++) {
     const r = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { "User-Agent": "Ultima/2.2.5", Accept: "application/json", ...headers },
+      headers: { "User-Agent": `Ultima/${MODULE_VERSION}`, Accept: "application/json", ...headers },
     });
     const text = await r.text();
     // Retry only an immediate gateway-style failure. Never retry a timeout:
@@ -156,20 +159,20 @@ function markUp(url) { cooldowns.delete(url); }
 async function detectKind(server) {
   const cached = kinds.get(server);
   if (cached && cached.expiresAt > Date.now()) return cached.kind;
-  try {
-    const r = await get(`${server}/search/tracks?q=test&limit=1`, { timeoutMs: 5000, retries: 1 });
-    if (r.body && Array.isArray(r.body.tracks)) {
-      kinds.set(server, { kind: "streamer", expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
-      return "streamer";
-    }
-  } catch { /* not a streamer */ }
-  try {
-    const r = await get(`${server}/search?q=test&n=1`, { timeoutMs: 5000, retries: 1 });
-    if (r.body && Array.isArray(r.body.data)) {
-      kinds.set(server, { kind: "relay", expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
-      return "relay";
-    }
-  } catch { /* not a relay */ }
+  // Probe both shapes in parallel so a cold isolate pays one round trip of
+  // latency, not two sequential ones.
+  const [streamer, relay] = await Promise.allSettled([
+    get(`${server}/search/tracks?q=test&limit=1`, { timeoutMs: 2500 }),
+    get(`${server}/search?q=test&n=1`, { timeoutMs: 2500 }),
+  ]);
+  if (streamer.status === "fulfilled" && streamer.value.body && Array.isArray(streamer.value.body.tracks)) {
+    kinds.set(server, { kind: "streamer", expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
+    return "streamer";
+  }
+  if (relay.status === "fulfilled" && relay.value.body && Array.isArray(relay.value.body.data)) {
+    kinds.set(server, { kind: "relay", expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
+    return "relay";
+  }
   kinds.delete(server);
   return null;
 }
@@ -239,8 +242,8 @@ async function searchMonoServer(server, q) {
   if (!kind) { markDown(server); return []; }
   try {
     const r = kind === "streamer"
-      ? await get(`${server}/search/tracks?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`, { retries: 1 })
-      : await get(`${server}/search?q=${encodeURIComponent(q)}&n=${SEARCH_LIMIT}`, { retries: 1 });
+      ? await get(`${server}/search/tracks?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`)
+      : await get(`${server}/search?q=${encodeURIComponent(q)}&n=${SEARCH_LIMIT}`);
     if (!r.ok) { noteProvider("mono", { status: r.status, count: 0 }); markDown(server); return []; }
     const raw = kind === "streamer" ? (r.body && r.body.tracks) : (r.body && r.body.data);
     if (!Array.isArray(raw)) { noteProvider("mono", { status: r.status, count: 0 }); markDown(server); return []; }
@@ -258,7 +261,7 @@ async function searchMonoServer(server, q) {
 // relay needs one header-fetch to learn the real stream link
 async function resolveRelayStreamUrl(server, id) {
   try {
-    const r = await get(`${server}/s/${encodeURIComponent(id)}?q=flac`, { timeoutMs: 6000, retries: 1 });
+    const r = await get(`${server}/s/${encodeURIComponent(id)}?q=flac`, { timeoutMs: 5000, retries: 1 });
     const link = r.headers.get("x-relay-stream");
     if (r.ok && link && link.startsWith("http")) { markUp(server); return link; }
   } catch { /* fall through */ }
@@ -442,30 +445,42 @@ async function searchArchive(q, quality = "hires") {
   if (!safe) return [];
   const rows = "fl[]=identifier,title,creator&rows=8&page=1&sort%5B%5D=downloads+desc&output=json";
   const search = async (query) => {
-    const r = await get(
+    // Race both Archive.org endpoints in parallel and take the first usable
+    // answer. advancedsearch 400s from some datacenter IPs while scrape
+    // answers normally (verified from Vercel), and the reverse happens too,
+    // so neither is safe as a strictly sequential fallback.
+    const advPromise = get(
       `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}&${rows}`,
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.5" } }
-    );
-    const docs = (r.body && r.body.response && r.body.response.docs) || [];
-    if (docs.length) {
-      noteProvider("archive", { status: r.status, docs: docs.length, via: "advancedsearch" });
-      return docs;
-    }
-    // Archive.org's advancedsearch endpoint returns 400 to some datacenter
-    // IPs (verified from Vercel) while the scrape API answers normally.
-    const scrape = await get(
+      { timeoutMs: 5000, headers: { "User-Agent": `Ultima/${MODULE_VERSION}` } }
+    ).then((r) => ({
+      via: "advancedsearch",
+      status: r.status,
+      text: r.text,
+      docs: (r.body && r.body.response && r.body.response.docs) || [],
+    })).catch(() => ({ via: "advancedsearch", status: 0, text: "", docs: [] }));
+    const scrapePromise = get(
       `https://archive.org/services/search/v1/scrape?q=${encodeURIComponent(query)}`
         + "&fields=identifier,title,creator,downloads&count=100&sorts=downloads%20desc",
-      { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.5" } }
-    );
-    const items = (scrape.body && scrape.body.items) || [];
-    noteProvider("archive", {
-      status: scrape.status,
-      docs: items.length,
+      { timeoutMs: 5000, headers: { "User-Agent": `Ultima/${MODULE_VERSION}` } }
+    ).then((r) => ({
       via: "scrape",
-      ...(scrape.status >= 400 ? { detail: scrape.text.slice(0, 160) } : {}),
+      status: r.status,
+      text: r.text,
+      docs: ((r.body && r.body.items) || []).slice(0, 8),
+    })).catch(() => ({ via: "scrape", status: 0, text: "", docs: [] }));
+
+    let chosen = await Promise.race([advPromise, scrapePromise]);
+    if (!chosen.docs.length) {
+      const other = await (chosen.via === "advancedsearch" ? scrapePromise : advPromise);
+      if (other.docs.length) chosen = other;
+    }
+    noteProvider("archive", {
+      status: chosen.status,
+      docs: chosen.docs.length,
+      via: chosen.via,
+      ...(chosen.status >= 400 ? { detail: String(chosen.text || "").slice(0, 160) } : {}),
     });
-    return items.slice(0, 8);
+    return chosen.docs;
   };
   try {
     // Description matters: a live show's item title rarely names the song,
@@ -478,12 +493,20 @@ async function searchArchive(q, quality = "hires") {
     if (!docs.length) return [];
 
     const metas = await Promise.allSettled(
-      docs.slice(0, 5).map(async (doc, itemIndex) => {
-        const m = await get(
-          `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
-          { timeoutMs: 10000, retries: 1, headers: { "User-Agent": "Ultima/2.2.5" } }
+      docs.slice(0, 3).map(async (doc, itemIndex) => {
+        const meta = await cachedSearch(
+          `archive-meta:${doc.identifier}`,
+          async () => {
+            const m = await get(
+              `https://archive.org/metadata/${encodeURIComponent(doc.identifier)}`,
+              { timeoutMs: 5000, headers: { "User-Agent": `Ultima/${MODULE_VERSION}` } }
+            );
+            return m.body;
+          },
+          10 * 60 * 1000,
+          30 * 1000
         );
-        return { doc, meta: m.body, itemIndex };
+        return { doc, meta, itemIndex };
       })
     );
 
@@ -527,7 +550,7 @@ async function searchArchive(q, quality = "hires") {
           _trackNo: Number(file.track) || null,
         };
         if (track.duration && track.duration > 5400) continue;
-        track._archiveScore = matchScore(q, track, itemIndex) + (5 - itemIndex) * 3;
+        track._archiveScore = matchScore(q, track, itemIndex) + (3 - itemIndex) * 3;
 
         // The same recording often exists as 16-bit and 24-bit files.
         // Keep one, chosen for the quality Mochy asked for.
@@ -575,7 +598,7 @@ async function searchInstable(q) {
     // Dec 2026: the gateway 401s without an Authorization header, but any
     // non-empty value passes (never validated). Dummy value, no secret.
     const r = await get(`${INSTABLE_BASE}/api/search?q=${encodeURIComponent(q)}`,
-      { timeoutMs: 10000, retries: 1, headers: { Authorization: "Bearer instable-public" } });
+      { timeoutMs: 4500, headers: { Authorization: "Bearer instable-public" } });
     if (!r.ok || !r.body || r.body.success !== true) {
       noteProvider("instable", { status: r.status, count: 0 });
       return [];
@@ -597,7 +620,7 @@ async function resolveInstableStream(trackId, quality) {
   for (const qid of chain) {
     try {
       const r = await get(`${INSTABLE_BASE}/api/player/stream/${encodeURIComponent(trackId)}?quality=${qid}`,
-        { timeoutMs: 12000, headers: { Authorization: "Bearer instable-public" } });
+        { timeoutMs: 8000, headers: { Authorization: "Bearer instable-public" } });
       if (r.ok && r.body && typeof r.body.url === "string" && r.body.url.startsWith("https://")
           && r.body.sample !== true) {
         return {
@@ -657,7 +680,7 @@ async function searchMuzo(q, env) {
   try {
     const r = await get(
       `${MUZO_BASE}/api/v1/ytm/search?q=${encodeURIComponent(q)}&filter=songs&limit=10`,
-      { timeoutMs: 10000, headers: { "X-API-Key": key } });
+      { timeoutMs: 5000, headers: { "X-API-Key": key } });
     if (!r.ok || !r.body || !Array.isArray(r.body.items)) {
       noteProvider("muzo", { status: r.status, count: 0 });
       return [];
@@ -679,7 +702,7 @@ async function resolveMuzoLosslessUrl(videoId, env) {
   try {
     const r = await get(
       `${MUZO_BASE}/api/v1/stream/lossless?id=${encodeURIComponent(videoId)}`,
-      { timeoutMs: 12000, headers: { "X-API-Key": key } });
+      { timeoutMs: 8000, headers: { "X-API-Key": key } });
     if (!r.ok || !r.body || r.body.sample === true || r.body.preview === true) return null;
     const b = r.body;
     const u = (typeof b.url === "string" && b.url)
@@ -754,7 +777,7 @@ function normRezenItem(t, src) {
 async function searchRezenPool(kind, q) {
   const endpoint = `/p/${kind}/search?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`;
   try {
-    const r = await get(`${REZEN_BASE}${endpoint}`, { timeoutMs: 10000, retries: 1 });
+    const r = await get(`${REZEN_BASE}${endpoint}`, { timeoutMs: 4000 });
     if (!r.ok || !r.body || !Array.isArray(r.body.tracks)) {
       noteProvider(`rezen_${kind}`, { status: r.status, count: 0 });
       return [];
@@ -775,7 +798,7 @@ async function resolveRezenStream(kind, trackId, quality) {
   try {
     const r = await get(
       `${REZEN_BASE}/p/${kind}/stream/${encodeURIComponent(trackId)}?quality=${qParam}`,
-      { timeoutMs: 12000, retries: 1 }
+      { timeoutMs: 8000, retries: 1 }
     );
     if (r.ok && r.body && typeof r.body.url === "string" && r.body.url.startsWith("http")) {
       return { url: r.body.url, formatId: r.body.quality || 6, mimeType: r.body.mimeType || "audio/flac" };
@@ -810,8 +833,7 @@ async function discoverQobuzInstances(env) {
   return cachedSearch(`discovery:qobuz:${base}`, async () => {
     try {
       const r = await get(`${base}/api/discovery/qobuz`, {
-        timeoutMs: 6000,
-        retries: 1,
+        timeoutMs: 4000,
         headers: { Authorization: `Bearer ${key}` },
       });
       if (!r.ok || !r.body) return [];
@@ -837,7 +859,7 @@ function normQobuzItem(t) {
 async function searchQobuzInstance(instance, q) {
   if (cooled(instance)) return [];
   try {
-    const r = await get(`${instance}/api/get-music?q=${encodeURIComponent(q)}&offset=0`, { retries: 1 });
+    const r = await get(`${instance}/api/get-music?q=${encodeURIComponent(q)}&offset=0`);
     if (!r.ok || !r.body) { markDown(instance); return []; }
     const items = (r.body.tracks && r.body.tracks.items)
       || (r.body.data && r.body.data.tracks && r.body.data.tracks.items) || [];
@@ -856,7 +878,7 @@ async function resolveQobuzInstanceStream(instance, trackId, quality) {
     try {
       const r = await get(
         `${instance}/api/download-music?track_id=${encodeURIComponent(trackId)}&quality=${formatId}`,
-        { timeoutMs: 10000, retries: 1 }
+        { timeoutMs: 8000, retries: 1 }
       );
       const body = r.body && r.body.data && typeof r.body.data === "object" ? r.body.data : r.body;
       if (r.ok && body && typeof body.url === "string" && body.url.startsWith("http")
@@ -953,23 +975,26 @@ function landingPage(env) {
 
 
 // Small deterministic orchestrator: providers race in parallel, but one slow
-// source should not hold the whole search hostage. After the soft deadline,
-// return when at least two source families have useful results or three have
-// settled. Slow jobs keep running and populate the warm cache for next time.
-async function collectProviderGroups(jobs) {
+// source should not hold the whole search hostage. Returns as soon as every
+// job has settled, or when at least `minUseful` source families have usable
+// results, whichever comes first. `deadlineMs` is the hard cap for the tier.
+// Slow jobs keep running in the background and populate the warm cache.
+async function collectGroups(jobs, deadlineMs = FAST_DEADLINE_MS, minUseful = 2) {
   const groups = jobs.map(() => []);
+  if (!jobs.length) return groups;
   let settledCount = 0;
+  let finishEarly;
+  const earlyDone = new Promise((resolve) => { finishEarly = resolve; });
   const tracked = jobs.map((job, index) => Promise.resolve(job).then(
     (value) => { groups[index] = Array.isArray(value) ? value : []; },
     () => { groups[index] = []; }
-  ).finally(() => { settledCount++; }));
+  ).finally(() => {
+    settledCount++;
+    const useful = groups.filter((group) => group.length > 0).length;
+    if (settledCount >= jobs.length || useful >= minUseful) finishEarly();
+  }));
   const allDone = Promise.allSettled(tracked);
-
-  await Promise.race([allDone, sleep(2500)]);
-  const useful = groups.filter((group) => group.length > 0).length;
-  if (settledCount < jobs.length && useful < 2 && settledCount < 3) {
-    await Promise.race([allDone, sleep(2000)]);
-  }
+  await Promise.race([allDone, earlyDone, sleep(deadlineMs)]);
   return groups;
 }
 
@@ -982,35 +1007,46 @@ async function handleSearch(url, env) {
   const monoServers = list(env.MONO_SERVERS);
   const servers = monoServers.length ? monoServers : DEFAULT_MONO;
 
-  const jobs = [
+  // Tier 1 (fast): Monochrome, Instable, ReZen Monochrome. These answer in
+  // well under a second when healthy, so most searches never pay for the
+  // slow tier. Tier 2 (Archive.org metadata fan-out, Muzo, ReZen pools,
+  // ArchivePool Qobuz) only runs when tier 1 is thin.
+  const fastJobs = [
     // All Monochrome servers are one source family for fairness purposes.
     Promise.allSettled(servers.map((server) => cachedSearch(
       `mono:${server}:${cacheQuery}`,
       () => searchMonoServer(server, q)
     ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])),
-    cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality)),
     cachedSearch(`instable:${cacheQuery}`, () => searchInstable(q)),
-    cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
-    ...(rezenEnabled("tidal", env) ? [cachedSearch(`rezen_tidal:${cacheQuery}`, () => searchRezenPool("tidal", q))] : []),
-    ...(rezenEnabled("qobuz", env) ? [cachedSearch(`rezen_qobuz:${cacheQuery}`, () => searchRezenPool("qobuz", q))] : []),
-    ...(rezenEnabled("arcod", env) ? [cachedSearch(`rezen_arcod:${cacheQuery}`, () => searchRezenPool("arcod", q))] : []),
     ...(rezenEnabled("monochrome", env) ? [cachedSearch(`rezen_mono:${cacheQuery}`, () => searchRezenPool("monochrome", q))] : []),
   ];
-  // Discovery must not hold search hostage. If it is slow, skip Qobuz for
-  // this response; the background lookup still populates the warm cache.
-  const qobuzInstances = await Promise.race([
-    discoverQobuzInstances(env),
-    sleep(1200).then(() => []),
-  ]);
-  if (qobuzInstances.length) {
-    jobs.push(Promise.allSettled(qobuzInstances.map((instance) => cachedSearch(
-      `qobuz:${instance}:${cacheQuery}`,
-      () => searchQobuzInstance(instance, q)
-    ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])));
-  }
+  let groups = await collectGroups(fastJobs, FAST_DEADLINE_MS, 2);
+  let ranked = rankAndInterleave(groups, q);
 
-  const groups = await collectProviderGroups(jobs);
-  const ranked = rankAndInterleave(groups, q);
+  if (ranked.length < 3) {
+    const slowJobs = [
+      cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality)),
+      cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
+      ...(rezenEnabled("tidal", env) ? [cachedSearch(`rezen_tidal:${cacheQuery}`, () => searchRezenPool("tidal", q))] : []),
+      ...(rezenEnabled("qobuz", env) ? [cachedSearch(`rezen_qobuz:${cacheQuery}`, () => searchRezenPool("qobuz", q))] : []),
+      ...(rezenEnabled("arcod", env) ? [cachedSearch(`rezen_arcod:${cacheQuery}`, () => searchRezenPool("arcod", q))] : []),
+    ];
+    // Discovery must not hold search hostage. If it is slow, skip Qobuz for
+    // this response; the background lookup still populates the warm cache.
+    const qobuzInstances = await Promise.race([
+      discoverQobuzInstances(env),
+      sleep(800).then(() => []),
+    ]);
+    if (qobuzInstances.length) {
+      slowJobs.push(Promise.allSettled(qobuzInstances.map((instance) => cachedSearch(
+        `qobuz:${instance}:${cacheQuery}`,
+        () => searchQobuzInstance(instance, q)
+      ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])));
+    }
+    const slowGroups = await collectGroups(slowJobs, SLOW_DEADLINE_MS, 2);
+    groups = [...groups, ...slowGroups];
+    ranked = rankAndInterleave(groups, q);
+  }
 
   // Inline stream URLs for the top candidates, so Mochy skips /stream calls.
   // Archive.org hi-res files are the exception: leaving streamURL off lets
@@ -1040,7 +1076,7 @@ async function handleSearch(url, env) {
       delete t.streamURL;
     }
   });
-  await Promise.race([Promise.allSettled(inlineJobs), sleep(1500)]);
+  await Promise.race([Promise.allSettled(inlineJobs), sleep(INLINE_RACE_MS)]);
 
   // A candidate whose stream we just proved unavailable should not win
   // Mochy's matcher and then fail playback. Drop it and let the next
@@ -1068,7 +1104,11 @@ async function handleSearch(url, env) {
     if (t.streamURL && t._src !== "z") out.streamURL = t.streamURL;
     return out;
   });
-  return json({ tracks });
+  // Short edge cache: repeat queries (Mochy replays, retries) skip the
+  // worker entirely. Stream URLs inside stay valid well beyond 60 s.
+  return json({ tracks }, 200, {
+    "cache-control": "public, s-maxage=60, stale-while-revalidate=30",
+  });
 }
 
 async function handleStream(id, url, env) {
@@ -1160,11 +1200,19 @@ export default {
       const m = p.match(/^\/stream\/(.+)$/);
       if (m) return await handleStream(decodeURIComponent(m[1]), url, env);
       if (p === "/health") {
+        const diagnostics = Object.fromEntries(
+          Object.entries(providerDiagnostics).map(([name, d]) => {
+            const { detail, ...safe } = d || {};
+            return [name, safe];
+          })
+        );
         return json({
           ok: true,
           module: "ultima",
           version: MODULE_VERSION,
           sources: configuredSources(env),
+          diagnostics,
+          cacheEntries: searchCache.size,
         });
       }
       if (p === "/") return landingPage(env);
