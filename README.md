@@ -4,11 +4,11 @@ Free FLAC for [Mochy-Music](https://github.com/realidkroo/Mochy-Music), no accou
 subscription. A web module that fans out to free sources in parallel and returns
 lossless streams Mochy can play.
 
-Live at **https://mochy-freeflac.vercel.app** — add it in Mochy under
-Settings → Modules → Find more sources:
+Live at **https://mochy-qobuz.arshaan-imam.workers.dev** (Cloudflare Workers) —
+add it in Mochy under Settings → Modules → Find more sources:
 
 ```
-https://mochy-freeflac.vercel.app/manifest.json
+https://mochy-qobuz.arshaan-imam.workers.dev/manifest.json
 ```
 
 ![Ultima logo](vercel/public/logo.png)
@@ -17,7 +17,7 @@ https://mochy-freeflac.vercel.app/manifest.json
 
 | Source | What it serves | Status |
 |---|---|---|
-| Monochrome (`tracks.monochrome.st`) | Mainstream, FLAC | Live, fragile, no backup |
+| Monochrome (`tracks.monochrome.st`) | Mainstream, FLAC | Search live; streams are probed before inlining and dropped when session-gated (401) |
 | Instable (`instable.arcod.xyz`) | Qobuz catalog, up to 24-bit FLAC | Live; the auth gate is presence-only, a dummy `Authorization` header passes |
 | Muzo Data (`data.kouzu.in`) | YouTube Music search + real 16-bit FLAC resolve, 1 credit per play, 100 free credits/day | Live, needs `MUZO_API_KEY` |
 | Archive.org | Live shows, 78s, netlabels, FLAC | Live; multi-track items are expanded into individual tracks |
@@ -50,16 +50,17 @@ ArchivePool-discovered Qobuz, `z` Muzo, `i` Archive.org).
 Run the mocked provider tests with:
 
 ```bash
-node --test worker.test.mjs
+node --loader ./test-loader.mjs --test worker.test.mjs
 ```
 
 ## Deploy
 
-### Vercel (live)
+### Cloudflare Workers (live)
 
-`vercel/` holds the Edge Function deployment (`api/index.js` wraps `worker.js`,
-`vercel.json` rewrites everything to it, `public/` holds the logo). Set
-`MUZO_API_KEY` as an encrypted production env var, then deploy.
+`wrangler.toml` is the deploy config (`mochy-qobuz`); `logo-png.bin` and
+`banner-webp.bin` are the module artwork, imported as Data modules. Set
+`MUZO_API_KEY` (and optionally `SEREIN_BASE_URL`) as Worker secrets, then
+`wrangler deploy`. The old Vercel deployment is retired.
 
 ### Anywhere else
 
@@ -74,6 +75,7 @@ it to plain Node. `wrangler.toml` is the Cloudflare Workers config.
 | `MUZO_API_KEY` | No | Muzo Data key (free at https://data.kouzu.in/console, 100 credits/day). Provider is skipped entirely when unset |
 | `ARCHIVEPOOL_READ_KEY` | No | ArchivePool read key. Enables Qobuz instance discovery only; skipped entirely when unset |
 | `ARCHIVEPOOL_URL` | No | ArchivePool base URL; default `https://archivepool.vercel.app` |
+| `SEREIN_BASE_URL` | No | Optional Serein source base URL; skipped when unset |
 
 ## Notes
 

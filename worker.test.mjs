@@ -13,14 +13,25 @@ function resetCounts() {
 }
 resetCounts();
 
-globalThis.fetch = async (input) => {
+globalThis.fetch = async (input, init = {}) => {
   const url = new URL(String(input));
+  const audio = () => new Response(new Uint8Array([0x66, 0x4c, 0x61, 0x43]), {
+    status: init.headers?.Range ? 206 : 200,
+    headers: { "content-type": "audio/flac", "content-range": "bytes 0-0/100", "accept-ranges": "bytes" },
+  });
+  if (url.hostname === "tracks.monochrome.st" && url.pathname.startsWith("/track/")) {
+    if (url.pathname.includes("dead")) return jsonResponse({ error: "SESSION_REQUIRED" }, 401);
+    return audio();
+  }
+  if (url.hostname === "cdn.example") return audio();
+  if (url.hostname === "archive.org" && url.pathname.startsWith("/download/")) return audio();
 
   if (url.hostname === "tracks.monochrome.st") {
     const q = url.searchParams.get("q") || "";
     if (q === "test") return jsonResponse({ tracks: [] });
     counts.mono++;
     if (q.includes("qualitytest") || q.includes("pooltest") || q.includes("fallbacktest")) return jsonResponse({ tracks: [] });
+    if (q.includes("monotest")) return jsonResponse({ tracks: [{ trackId: "dead1", title: "Mono Song", artistNames: ["Artist"], duration: 180, isrc: "MONODEAD0001" }] });
     return jsonResponse({
       tracks: Array.from({ length: 10 }, (_, i) => ({
         trackId: `m${i}`,
@@ -227,4 +238,21 @@ test("repeat Muzo stream resolves reuse the cached credit spend", async () => {
   assert.equal(first.body.quality, "LOSSLESS");
   assert.equal(second.body.quality, "LOSSLESS");
   assert.equal(counts.muzoLossless, 1);
+});
+
+test("session-gated Monochrome stream is dropped, not inlined", async () => {
+  const { body } = await call("/search?q=Artist%20Mono%20Song%20monotest&quality=best");
+  assert.ok(!body.tracks.some((t) => t.streamURL?.includes("/track/dead")), "dead mono stream must not be inlined");
+  assert.ok(!body.tracks.some((t) => t.id.includes("dead1")), "dead mono candidate should be dropped");
+});
+
+test("muzo-play proxies resolved lossless bytes with range", async () => {
+  const res = await handler.fetch(
+    new Request("https://ultima.example/muzo-play/video0", { headers: { Range: "bytes=0-0" } }),
+    { MUZO_API_KEY: "test-key" },
+  );
+  assert.equal(res.status, 206);
+  assert.equal(res.headers.get("content-type"), "audio/flac");
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  assert.equal(bytes[0], 0x66);
 });

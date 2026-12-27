@@ -1,3 +1,5 @@
+import logoAsset from "./logo-png.bin";
+import bannerAsset from "./banner-webp.bin";
 // Mochy web module: free FLAC aggregator (personal use).
 //
 // Fans out to Monochrome-compatible servers (Mochy's own free-FLAC ecosystem)
@@ -18,17 +20,14 @@
 //                   optional ArchivePool read key; enables Qobuz instance
 //                   discovery when the pool actually has live instances
 //   ARCHIVEPOOL_URL optional ArchivePool base URL
-//   REZEN_TIDAL_ENABLED     enable ReZen Tidal pool (default: true)
-//   REZEN_QOBUZ_ENABLED     enable ReZen Qobuz pool (default: true)
-//   REZEN_ARCOD_ENABLED     enable ReZen Arcod pool (default: true)
-//   REZEN_MONO_ENABLED      enable ReZen Monochrome pool (default: true)
-const MODULE_VERSION = "2.4.1";
+const MODULE_VERSION = "2.4.5";
 const DEFAULT_MONO = ["https://tracks.monochrome.st"];
 const PER_CALL_MS = 4000;
 const SEARCH_LIMIT = 10;
 const RESULT_LIMIT = 10;
-const INLINE_LIMIT = 4;
-const INLINE_RACE_MS = 800;
+const INLINE_LIMIT = 10;
+const INLINE_RACE_MS = 2500;
+const PREFERRED_GRACE_MS = 220;
 const FAST_DEADLINE_MS = 2000;
 const SLOW_DEADLINE_MS = 2500;
 const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -82,20 +81,24 @@ function normQuality(value) {
   return "hires"; // best, hires, HI_RES_LOSSLESS
 }
 
-async function get(url, { timeoutMs = PER_CALL_MS, headers = {}, retries = 0 } = {}) {
+async function get(url, { timeoutMs = PER_CALL_MS, headers = {}, retries = 0, budgetMs } = {}) {
+  const deadline = performance.now() + (budgetMs ?? (timeoutMs * (1 + retries) + 250 * retries));
   for (let attempt = 0; ; attempt++) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return { ok: false, status: 504, body: null };
     const r = await fetch(url, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(Math.min(remaining, timeoutMs)),
       headers: { "User-Agent": `Ultima/${MODULE_VERSION}`, Accept: "application/json", ...headers },
     });
-    const text = await r.text();
     // Retry only an immediate gateway-style failure. Never retry a timeout:
     // that could push the whole search past Mochy's read deadline. Callers
     // that spend credits (Muzo) leave retries at zero.
     if (attempt < retries && [502, 503, 504].includes(r.status)) {
-      await sleep(250);
-      continue;
+      r.body?.cancel().catch(() => {});
+      if (deadline - performance.now() > 250) { await sleep(250); continue; }
+      return { ok: false, status: r.status, body: null };
     }
+    const text = await r.text();
     let body = null;
     try { body = JSON.parse(text); } catch { /* not json */ }
     return { status: r.status, ok: r.ok, body, text, headers: r.headers };
@@ -222,7 +225,7 @@ async function searchMonoServer(server, q) {
   // A wrong-shape answer falls through to the relay shape in the same call.
   const cached = kinds.get(server);
   const order = cached && cached.expiresAt > Date.now()
-    ? [cached.kind]
+    ? [cached.kind, cached.kind === "streamer" ? "relay" : "streamer"]
     : ["streamer", "relay"];
   for (const kind of order) {
     try {
@@ -247,11 +250,15 @@ async function searchMonoServer(server, q) {
 // relay needs one header-fetch to learn the real stream link
 async function resolveRelayStreamUrl(server, id) {
   try {
-    const r = await get(`${server}/s/${encodeURIComponent(id)}?q=flac`, { timeoutMs: 5000, retries: 1 });
+    const r = await fetch(`${server}/s/${encodeURIComponent(id)}?q=flac`, {
+      signal: AbortSignal.timeout(4500),
+      headers: { "User-Agent": `Ultima/${MODULE_VERSION}`, Accept: "application/json" },
+    });
     const link = r.headers.get("x-relay-stream");
-    if (r.ok && link && link.startsWith("http")) { markUp(server); return link; }
-  } catch { /* fall through */ }
-  markDown(server);
+    // The body isn't part of the resolver contract. Do not wait for it.
+    r.body?.cancel().catch(() => {});
+    if (r.ok && /^https?:\/\//i.test(link || "")) { markUp(server); return link; }
+  } catch { /* leave other sources available */ }
   return null;
 }
 
@@ -264,9 +271,41 @@ async function relayStreamUrl(server, id) {
   );
 }
 
+// A resolved URL is not proof of playback: Monochrome streamer URLs now
+// redirect to a session-gated API (401 SESSION_REQUIRED), and other pools
+// hand back dead links. Probe one byte before inlining/ranking a stream.
+async function probeAudioUrl(url) {
+  try {
+    const r = await fetch(url, {
+      headers: { "User-Agent": `Ultima/${MODULE_VERSION}`, Range: "bytes=0-0" },
+      signal: AbortSignal.timeout(2500),
+      redirect: "follow",
+    });
+    const type = (r.headers.get("content-type") || "").toLowerCase();
+    r.body?.cancel().catch(() => {});
+    const ok = (r.status === 200 || r.status === 206)
+      && !type.includes("application/json") && !type.includes("text/html");
+    return { ok, status: r.status };
+  } catch { return { ok: false, status: 0 }; }
+}
+
+async function verifyAudioUrl(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return { ok: false, status: 0 };
+  return cachedSearch(`verify:${url}`, () => probeAudioUrl(url), 10 * 60 * 1000, 60 * 1000);
+}
+
 // ---------- ranking ----------
 
-const SOURCE_BONUS = { instable: 10, qobuz: 10, mono: 9, z: 6, ia: 2, rezen_tidal: 11, rezen_qobuz: 11, rezen_arcod: 10, rezen_mono: 9 };
+const SOURCE_BONUS = { instable: 10, qobuz: 10, mono: 9, z: 8, ia: 4, serein: 15 };
+
+function playbackTier(track) {
+  if (track._src === "qobuz") return 2;
+  return 0;
+}
+
+function compareCandidates(a, b) {
+  return (b._rank ?? b._score) - (a._rank ?? a._score);
+}
 const VERSION_WORDS = ["live", "remix", "sped up", "slowed", "nightcore", "karaoke", "instrumental", "cover"];
 
 function tokenOverlap(queryTokens, value) {
@@ -335,11 +374,11 @@ function dedupeBest(groups) {
         continue;
       }
       const current = kept[at];
-      const winner = (track._score || 0) > (current._score || 0) ? track : current;
+      const winner = compareCandidates(track, current) < 0 ? track : current;
       const loser = winner === track ? current : track;
       // Keep the better stream, but do not throw away useful metadata that
       // only the duplicate source supplied. Mochy's matcher uses it.
-      for (const field of ["artist", "album", "duration", "isrc", "_bitDepth", "_sampleRate"]) {
+      for (const field of ["artist", "album", "duration", "isrc"]) {
         if (!winner[field] && loser[field]) winner[field] = loser[field];
       }
       kept[at] = winner;
@@ -351,8 +390,13 @@ function dedupeBest(groups) {
 function rankAndInterleave(groups, query) {
   const scoredGroups = groups
     .map((group) => group
-      .map((track, index) => ({ ...track, _score: matchScore(query, track, index) }))
-      .sort((a, b) => b._score - a._score))
+      .map((track, index) => {
+        const _score = matchScore(query, track, index);
+        // At most 22 points: priority can break close matches but cannot erase
+        // the larger title/artist or explicit version penalties.
+        return { ...track, _score, _rank: _score + 11 * playbackTier(track) };
+      })
+      .sort(compareCandidates))
     .filter((group) => group.length)
     .map((group) => {
       // Fairness is not a quota for junk. A source only keeps candidates
@@ -366,7 +410,7 @@ function rankAndInterleave(groups, query) {
   const queues = scoredGroups
     .map((group) => group.filter((track) => unique.has(track)))
     .filter((group) => group.length)
-    .sort((a, b) => b[0]._score - a[0]._score);
+    .sort((a, b) => compareCandidates(a[0], b[0]));
 
   // One result from each source per round. The strongest source leads, but
   // Monochrome/Instable can no longer fill the whole answer before Muzo or
@@ -603,10 +647,13 @@ async function resolveInstableStream(trackId, quality) {
   const chain = quality === "high" ? [5, 6]
     : quality === "lossless" ? [6, 7, 27]
     : [27, 7, 6];
+  const deadline = performance.now() + 5500;
   for (const qid of chain) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) break;
     try {
       const r = await get(`${INSTABLE_BASE}/api/player/stream/${encodeURIComponent(trackId)}?quality=${qid}`,
-        { timeoutMs: 8000, headers: { Authorization: "Bearer instable-public" } });
+        { timeoutMs: Math.min(remaining, 2500), budgetMs: remaining, headers: { Authorization: "Bearer instable-public" } });
       if (r.ok && r.body && typeof r.body.url === "string" && r.body.url.startsWith("https://")
           && r.body.sample !== true) {
         return {
@@ -716,89 +763,120 @@ async function muzoLosslessUrl(videoId, env) {
 async function handleMuzoPlay(videoId, request, env) {
   const key = muzoKey(env);
   if (!key) return json({ error: "not found" }, 404);
-  const upstream = `${MUZO_BASE}/api/v1/stream/play?id=${encodeURIComponent(videoId)}&format=flac&key=${encodeURIComponent(key)}`;
-  const headers = { Authorization: `Bearer ${key}` };
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return json({ error: "method not allowed" }, 405, { Allow: "GET, HEAD" });
+  }
   const range = request.headers.get("range");
-  if (range) headers.Range = range;
-  try {
-    const r = await fetch(upstream, { signal: AbortSignal.timeout(30000), headers });
-    if (!r.ok || !r.body) return json({ error: "not found" }, 404);
-    const out = new Headers();
-    for (const h of ["content-type", "content-length", "content-range", "accept-ranges"]) {
-      const v = r.headers.get(h);
-      if (v) out.set(h, v);
+  // The /stream/play endpoint started 404ing while /stream/lossless still
+  // resolves a real FLAC URL, so proxy the resolved URL first and keep the
+  // play endpoint as fallback. Either way the key stays server-side.
+  const resolved = await muzoLosslessUrl(videoId, env).catch(() => null);
+  const candidates = [
+    ...(resolved ? [{ url: resolved, headers: {} }] : []),
+    { url: `${MUZO_BASE}/api/v1/stream/play?id=${encodeURIComponent(videoId)}&format=flac&key=${encodeURIComponent(key)}`,
+      headers: { Authorization: `Bearer ${key}` } },
+  ];
+  let lastStatus = 404;
+  for (const candidate of candidates) {
+    const headers = { "User-Agent": `Ultima/${MODULE_VERSION}`, ...candidate.headers };
+    if (range) headers.Range = range;
+    const controller = new AbortController();
+    if (request.signal.aborted) controller.abort();
+    else request.signal.addEventListener("abort", () => controller.abort(), { once: true });
+    const timer = setTimeout(() => controller.abort(), 30000);
+    const started = performance.now();
+    try {
+      const r = await fetch(candidate.url, { signal: controller.signal, headers, redirect: "follow" });
+      lastStatus = r.status;
+      const type = (r.headers.get("content-type") || "").toLowerCase();
+      const isAudio = !type.includes("application/json") && !type.includes("text/html");
+      if (r.status === 416) {
+        r.body?.cancel().catch(() => {});
+        const out = new Headers({ "Cache-Control": "private, no-store" });
+        const cr = r.headers.get("content-range");
+        if (cr) out.set("content-range", cr);
+        return new Response(null, { status: 416, headers: out });
+      }
+      if (!r.ok || !isAudio || (request.method !== "HEAD" && !r.body)) {
+        r.body?.cancel().catch(() => {});
+        continue;
+      }
+      const out = new Headers({ "Cache-Control": "private, no-store",
+        "Server-Timing": `upstream;dur=${Math.round(performance.now() - started)}` });
+      for (const h of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
+        const value = r.headers.get(h);
+        if (value) out.set(h, value);
+      }
+      if (!out.has("content-type")) out.set("content-type", "audio/flac");
+      if (!out.has("accept-ranges") && r.status === 206) out.set("accept-ranges", "bytes");
+      if (request.method === "HEAD") r.body?.cancel().catch(() => {});
+      return new Response(request.method === "HEAD" ? null : r.body, { status: r.status, headers: out });
+    } catch {
+      lastStatus = controller.signal.aborted ? 504 : 502;
+    } finally {
+      clearTimeout(timer);
     }
-    if (!out.has("content-type")) out.set("content-type", "audio/flac");
-    return new Response(r.body, { status: r.status, headers: out });
-  } catch { return json({ error: "not found" }, 404); }
+  }
+  return json({ error: "audio unavailable" }, lastStatus === 429 ? 429 : 404);
 }
 
-// ---------- ReZen pools (Tidal, Qobuz, Arcod, Monochrome) ----------
-// ReZen exposes pooled manifests and search/stream endpoints for several
-// providers. We call their search endpoints directly and resolve streams
-// through their /stream/{id} routes. No auth required; they handle tokens.
-const REZEN_BASE = "https://rezen-lossless.vercel.app";
-
-function rezenEnabled(kind, env) {
-  const key = `REZEN_${kind.toUpperCase()}_ENABLED`;
-  const val = (env[key] || "true").toString().toLowerCase();
-  return val !== "false" && val !== "0";
+// Serein is optional. Its configured URL can include an access token.
+function sereinBase(env) {
+  return (env.SEREIN_BASE_URL || "").trim().replace(/\/+$/, "");
 }
-
-function normRezenItem(t, src) {
+function normSereinItem(t) {
   if (!t || t.id == null || !t.title) return null;
+  const q = String(t.audioQuality || "").toUpperCase();
+  const isHiRes = q.includes("HI_RES");
   return {
     id: String(t.id),
     title: t.title,
-    artist: artistNames(t.artists) || artistNames(t.artist) || "",
+    artist: artistNames(t.artist) || artistNames(t.artists) || "",
     album: albumName(t.album) || null,
     duration: durationSeconds(t.duration ?? t.durationSeconds),
     isrc: t.isrc || null,
-    _bitDepth: t.bitDepth || t.maximumBitDepth || null,
-    _sampleRate: t.sampleRate || t.maximumSampleRate || null,
-    _src: src,
+    _bitDepth: isHiRes ? 24 : 16,
+    _sampleRate: isHiRes ? 96e3 : 44100,
+    _src: "serein"
   };
 }
-
-async function searchRezenPool(kind, q) {
-  const endpoint = `/p/${kind}/search?q=${encodeURIComponent(q)}&limit=${SEARCH_LIMIT}`;
+async function searchSerein(q, base) {
   try {
-    const r = await get(`${REZEN_BASE}${endpoint}`, { timeoutMs: 4000 });
-    if (!r.ok || !r.body || !Array.isArray(r.body.tracks)) {
-      noteProvider(`rezen_${kind}`, { status: r.status, count: 0 });
+    const r = await get(`${base}/search?q=${encodeURIComponent(q)}`, { timeoutMs: 4e3 });
+    const list2 = r.ok && r.body ? Array.isArray(r.body) ? r.body : r.body.items || r.body.tracks || r.body.results : null;
+    if (!Array.isArray(list2)) {
+      noteProvider("serein", { status: r.status, count: 0 });
       return [];
     }
-    noteProvider(`rezen_${kind}`, { status: r.status, count: r.body.tracks.length });
-    return r.body.tracks
-      .slice(0, SEARCH_LIMIT)
-      .map((t) => normRezenItem(t, `rezen_${kind}`))
-      .filter(Boolean);
+    noteProvider("serein", { status: r.status, count: list2.length });
+    return list2.slice(0, SEARCH_LIMIT).map(normSereinItem).filter(Boolean);
   } catch (error) {
-    noteProvider(`rezen_${kind}`, { error: String(error && error.name || error), count: 0 });
+    noteProvider("serein", { error: String(error && error.name || error), count: 0 });
     return [];
   }
 }
-
-async function resolveRezenStream(kind, trackId, quality) {
-  const qParam = quality === "high" ? "high" : quality === "lossless" ? "lossless" : "hires";
+async function resolveSereinStream(trackId, base) {
   try {
-    const r = await get(
-      `${REZEN_BASE}/p/${kind}/stream/${encodeURIComponent(trackId)}?quality=${qParam}`,
-      { timeoutMs: 8000, retries: 1 }
-    );
+    const r = await get(`${base}/stream/${encodeURIComponent(trackId)}`, { timeoutMs: 4000, retries: 1, budgetMs: 5500 });
     if (r.ok && r.body && typeof r.body.url === "string" && r.body.url.startsWith("http")) {
-      return { url: r.body.url, formatId: r.body.quality || 6, mimeType: r.body.mimeType || "audio/flac" };
+      return {
+        url: r.body.url,
+        format: r.body.format || "flac",
+        codec: r.body.codec || "flac",
+        quality: r.body.quality || "LOSSLESS",
+        sampleRate: r.body.sampleRate || 44100
+      };
     }
-  } catch { /* fall through */ }
+  } catch {
+  }
   return null;
 }
-
-async function rezenStream(kind, trackId, quality) {
+async function sereinStream(trackId, base) {
   return cachedSearch(
-    `stream:rezen:${kind}:${trackId}:${quality}`,
-    () => resolveRezenStream(kind, trackId, quality),
-    60 * 1000,
-    5 * 1000
+    `stream:serein:${trackId}`,
+    () => resolveSereinStream(trackId, base),
+    60 * 1e3,
+    5 * 1e3
   );
 }
 
@@ -860,11 +938,14 @@ async function resolveQobuzInstanceStream(instance, trackId, quality) {
   const chain = quality === "high" ? [5, 6]
     : quality === "lossless" ? [6, 7, 27]
     : [27, 7, 6];
+  const deadline = performance.now() + 5500;
   for (const formatId of chain) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) break;
     try {
       const r = await get(
         `${instance}/api/download-music?track_id=${encodeURIComponent(trackId)}&quality=${formatId}`,
-        { timeoutMs: 8000, retries: 1 }
+        { timeoutMs: Math.min(remaining, 2500), budgetMs: remaining }
       );
       const body = r.body && r.body.data && typeof r.body.data === "object" ? r.body.data : r.body;
       if (r.ok && body && typeof body.url === "string" && body.url.startsWith("http")
@@ -894,7 +975,6 @@ async function qobuzInstanceStream(instance, trackId, quality) {
 // f1:z:<videoId>:x                    Muzo
 // f1:i:<identifier>:<filename>:<bitDepth>:<sampleRate>
 //                                     archive.org (id pre-encoded)
-// f1:rezen_<kind>:<trackId>:x         ReZen pools (tidal, qobuz, arcod, monochrome)
 const encId = (parts) => ["f1", ...parts.map((p) => encodeURIComponent(p))].join(":");
 const decId = (id) => {
   const p = String(id).split(":");
@@ -909,10 +989,7 @@ function configuredSources(env) {
   const sources = ["Monochrome", "Instable", "Archive.org"];
   if (muzoKey(env)) sources.push("Muzo Data");
   if (archivePoolKey(env)) sources.push("ArchivePool discovery");
-  if (rezenEnabled("tidal", env)) sources.push("ReZen Tidal");
-  if (rezenEnabled("qobuz", env)) sources.push("ReZen Qobuz");
-  if (rezenEnabled("arcod", env)) sources.push("ReZen Arcod");
-  if (rezenEnabled("monochrome", env)) sources.push("ReZen Monochrome");
+  if (sereinBase(env)) sources.push("Serein");
   return sources;
 }
 
@@ -923,7 +1000,8 @@ function manifest(env) {
     version: MODULE_VERSION,
     description: `Free FLAC, no account: ${configuredSources(env).join(" + ")}`,
     author: "Ichiro786",
-    icon: "/logo.png",
+    icon: "/logo.png?v=2.4.5",
+    banner: "/ultima-logo.webp?v=2.4.5",
     resources: ["search", "stream"],
     flairs: ["Lossless", "FLAC", "No account"],
     // violet accent, matches the Ultima logo; Mochy applies it while the module is on
@@ -965,26 +1043,59 @@ function landingPage(env) {
 // job has settled, or when at least `minUseful` source families have usable
 // results, whichever comes first. `deadlineMs` is the hard cap for the tier.
 // Slow jobs keep running in the background and populate the warm cache.
-async function collectGroups(jobs, deadlineMs = FAST_DEADLINE_MS, minUseful = 2) {
+async function collectGroups(jobs, deadlineMs = FAST_DEADLINE_MS, minUseful = 2, ctx) {
   const groups = jobs.map(() => []);
   if (!jobs.length) return groups;
-  let settledCount = 0;
-  let finishEarly;
-  const earlyDone = new Promise((resolve) => { finishEarly = resolve; });
-  const tracked = jobs.map((job, index) => Promise.resolve(job).then(
+  let remaining = jobs.length;
+  let preferredLeft = jobs.filter((job) => job.preferred).length;
+  let finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  let grace;
+  let settle;
+  const deadline = setTimeout(finish, deadlineMs);
+  const tracked = jobs.map(({ run, preferred }, index) => Promise.resolve().then(run).then(
     (value) => { groups[index] = Array.isArray(value) ? value : []; },
-    () => { groups[index] = []; }
+    () => { groups[index] = []; },
   ).finally(() => {
-    settledCount++;
-    const useful = groups.filter((group) => group.length > 0).length;
-    if (settledCount >= jobs.length || useful >= minUseful) finishEarly();
+    if (preferred) preferredLeft--;
+    if (--remaining === 0) return finish();
+    if (groups.filter((group) => group.length).length < minUseful) return;
+    if (!preferredLeft || jobs.some((job, i) => job.preferred && groups[i].length)) {
+      settle ??= setTimeout(finish, 12);
+    } else grace ??= setTimeout(finish, PREFERRED_GRACE_MS);
   }));
-  const allDone = Promise.allSettled(tracked);
-  await Promise.race([allDone, earlyDone, sleep(deadlineMs)]);
-  return groups;
+  ctx?.waitUntil(Promise.allSettled(tracked));
+  await done;
+  clearTimeout(deadline);
+  clearTimeout(grace);
+  clearTimeout(settle);
+  return groups.slice();
 }
 
-async function handleSearch(url, env) {
+function applyInline(track, stream) {
+  const spec = audioSpec(stream);
+  // Mochy's inline path is FLAC-only. Let /stream describe non-FLAC or
+  // unknown-resolution variants instead of stamping speculative metadata.
+  if (spec.format !== "flac" || !spec.bitDepth || !spec.sampleRate) return;
+  track.streamURL = stream.url;
+  track._bitDepth = spec.bitDepth;
+  track._sampleRate = spec.sampleRate;
+}
+
+function audioSpec(stream) {
+  const formatId = Number(stream.formatId);
+  if (formatId === 5 || stream.format === "mp3") {
+    return { format: "mp3", codec: "mp3", quality: "HIGH" };
+  }
+  if ([7, 27].includes(formatId) || stream.quality === "HI_RES_LOSSLESS") {
+    return { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24,
+      ...(stream.sampleRate ? { sampleRate: stream.sampleRate } : {}) };
+  }
+  return { format: "flac", codec: "flac", quality: "LOSSLESS", bitDepth: 16,
+    sampleRate: stream.sampleRate || 44100 };
+}
+
+async function handleSearch(url, env, ctx) {
   const q = (url.searchParams.get("q") || "").trim();
   if (!q) return json({ tracks: [] });
   const quality = normQuality(url.searchParams.get("quality"));
@@ -993,53 +1104,27 @@ async function handleSearch(url, env) {
   const monoServers = list(env.MONO_SERVERS);
   const servers = monoServers.length ? monoServers : DEFAULT_MONO;
 
-  // Tier 1 (fast, always asked): Monochrome, Instable, Muzo, and the ReZen
-  // pools (Monochrome, Tidal, Qobuz, Arcod). These are the primary sources.
-  // Tier 2 is Archive.org alone (plus ArchivePool Qobuz discovery), consulted
-  // only when tier 1 comes back thin or weak: it is the slowest source and
-  // the lowest ranked, so it should never tax a mainstream search.
+  const preferred = (run) => ({ run, preferred: true });
+  const fallback = (run) => ({ run });
+  const readyGroup = (jobs) => collectGroups(jobs.map(fallback), FAST_DEADLINE_MS, 1, ctx).then((groups) => groups.flat());
+  const base = sereinBase(env);
   const fastJobs = [
-    // All Monochrome servers are one source family for fairness purposes.
-    Promise.allSettled(servers.map((server) => cachedSearch(
-      `mono:${server}:${cacheQuery}`,
-      () => searchMonoServer(server, q)
-    ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])),
-    cachedSearch(`instable:${cacheQuery}`, () => searchInstable(q)),
-    cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)),
-    ...(rezenEnabled("monochrome", env) ? [cachedSearch(`rezen_mono:${cacheQuery}`, () => searchRezenPool("monochrome", q))] : []),
-    ...(rezenEnabled("tidal", env) ? [cachedSearch(`rezen_tidal:${cacheQuery}`, () => searchRezenPool("tidal", q))] : []),
-    ...(rezenEnabled("qobuz", env) ? [cachedSearch(`rezen_qobuz:${cacheQuery}`, () => searchRezenPool("qobuz", q))] : []),
-    ...(rezenEnabled("arcod", env) ? [cachedSearch(`rezen_arcod:${cacheQuery}`, () => searchRezenPool("arcod", q))] : []),
+    ...(archivePoolKey(env) ? [preferred(async () => readyGroup((await discoverQobuzInstances(env))
+      .map((instance) => () => cachedSearch(`qobuz:${instance}:${cacheQuery}`, () => searchQobuzInstance(instance, q)))))] : []),
+    ...(muzoKey(env) ? [fallback(() => cachedSearch(`muzo:${cacheQuery}`, () => searchMuzo(q, env)))] : []),
+    fallback(() => readyGroup(servers.map((server) => () => cachedSearch(
+      `mono:${server}:${cacheQuery}`, () => searchMonoServer(server, q))))),
+    fallback(() => cachedSearch(`instable:${cacheQuery}`, () => searchInstable(q))),
+    ...(base ? [fallback(() => cachedSearch(`serein:${cacheQuery}`, () => searchSerein(q, base)))] : []),
   ];
-  let groups = await collectGroups(fastJobs, FAST_DEADLINE_MS, 2);
+  let groups = await collectGroups(fastJobs, FAST_DEADLINE_MS, 2, ctx);
   let ranked = rankAndInterleave(groups, q);
-
-  // Dedupe collapses the same recording found by several families into one
-  // result, so ranked count alone is a bad trigger: three families agreeing
-  // on one song is a rich answer, not a thin one. At early-exit time a third
-  // family may still be in flight, so also trust a strong exact match: if
-  // the best fast result scores like the song that was asked for, the slow
-  // tier cannot improve the answer enough to justify its latency.
-  const fastFamilies = groups.filter((group) => group.length > 0).length;
-  const topScore = ranked.reduce((max, t) => Math.max(max, t._score || 0), 0);
-  if (ranked.length < 3 && fastFamilies < 3 && topScore < 100) {
-    const slowJobs = [
-      cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality)),
-    ];
-    // Discovery must not hold search hostage. If it is slow, skip Qobuz for
-    // this response; the background lookup still populates the warm cache.
-    const qobuzInstances = await Promise.race([
-      discoverQobuzInstances(env),
-      sleep(800).then(() => []),
-    ]);
-    if (qobuzInstances.length) {
-      slowJobs.push(Promise.allSettled(qobuzInstances.map((instance) => cachedSearch(
-        `qobuz:${instance}:${cacheQuery}`,
-        () => searchQobuzInstance(instance, q)
-      ))).then((settled) => settled.flatMap((s) => s.status === "fulfilled" ? s.value : [])));
-    }
-    const slowGroups = await collectGroups(slowJobs, SLOW_DEADLINE_MS, 2);
-    groups = [...groups, ...slowGroups];
+  const topScore = ranked.reduce((max, track) => Math.max(max, track._score || 0), 0);
+  if (ranked.length < 3 && groups.filter((group) => group.length).length < 3 && topScore < 100) {
+    const archive = await collectGroups([
+      fallback(() => cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality))),
+    ], SLOW_DEADLINE_MS, 1, ctx);
+    groups = [...groups, ...archive];
     ranked = rankAndInterleave(groups, q);
   }
 
@@ -1047,38 +1132,98 @@ async function handleSearch(url, env) {
   // Archive.org hi-res files are the exception: leaving streamURL off lets
   // /stream report bit depth/sample rate, so Mochy can reject a rate the
   // phone cannot decode instead of playing silence.
+  // Muzo search hits often have no lossless file; verify the first few
+  // Muzo candidates (resolve is cached, so playback reuses the credit).
+  const muzoVerify = new Set(ranked.filter((t) => t._src === "z").slice(0, 4).map((t) => t.id));
   const inlineJobs = ranked.slice(0, INLINE_LIMIT).map(async (t) => {
     if (t._src === "mono" && t._kind === "streamer") {
-      t.streamURL = `${t._server}/track/${encodeURIComponent(t.id)}`;
+      const u = `${t._server}/track/${encodeURIComponent(t.id)}`;
+      const v = await verifyAudioUrl(u);
+      if (v.ok) { t.streamURL = u; t._verified = true; }
+      else {
+        t._streamUnavailable = true;
+        // Session-gated streamer: skip this server briefly instead of
+        // ranking dead streams on every search.
+        if (v.status === 401 || v.status === 403) markDown(t._server, 10 * 60 * 1000);
+      }
     } else if (t._src === "mono" && t._kind === "relay") {
       const u = await relayStreamUrl(t._server, t.id);
-      if (u) t.streamURL = u;
+      if (u && (await verifyAudioUrl(u)).ok) t.streamURL = u;
       else t._streamUnavailable = true;
     } else if (t._src === "instable") {
       const stream = await instableStream(t.id, quality);
-      if (stream) t.streamURL = stream.url;
+      if (stream && (await verifyAudioUrl(stream.url)).ok) applyInline(t, stream);
       else t._streamUnavailable = true;
     } else if (t._src === "qobuz") {
       const stream = await qobuzInstanceStream(t._server, t.id, quality);
-      if (stream) t.streamURL = stream.url;
+      if (stream && (await verifyAudioUrl(stream.url)).ok) applyInline(t, stream);
       else t._streamUnavailable = true;
-    } else if (t._src && t._src.startsWith("rezen_")) {
-      const kind = t._src.replace("rezen_", "");
-      const stream = await rezenStream(kind, t.id, quality);
-      if (stream) t.streamURL = stream.url;
+    } else if (t._src === "serein") {
+      const stream = await sereinStream(t.id, sereinBase(env));
+      if (stream && (await verifyAudioUrl(stream.url)).ok) applyInline(t, stream);
       else t._streamUnavailable = true;
-    } else if (t._src === "ia" && (t._sampleRate || 44100) > 48000) {
-      delete t.streamURL;
+    } else if (t._src === "z" && muzoVerify.has(t.id)) {
+      const u = await muzoLosslessUrl(t.id, env).catch(() => null);
+      if (!u || !(await verifyAudioUrl(u)).ok) t._streamUnavailable = true;
+      else t._verified = true;
+    } else if (t._src === "ia") {
+      if ((t._sampleRate || 44100) > 48000) delete t.streamURL;
+      else if (t.streamURL && !(await verifyAudioUrl(t.streamURL)).ok) t._streamUnavailable = true;
     }
   });
-  await Promise.race([Promise.allSettled(inlineJobs), sleep(INLINE_RACE_MS)]);
+  const inlineDone = Promise.allSettled(inlineJobs);
+  ctx?.waitUntil(inlineDone);
+  let inlineTimer;
+  await Promise.race([inlineDone, new Promise((done) => { inlineTimer = setTimeout(done, INLINE_RACE_MS); })]);
+  clearTimeout(inlineTimer);
 
   // A candidate whose stream we just proved unavailable should not win
   // Mochy's matcher and then fail playback. Drop it and let the next
   // source's copy of the song take its place.
-  const playable = ranked.filter((t) => !t._streamUnavailable);
+  const unavailable = ranked.filter((t) => t._streamUnavailable);
+  const playable = unavailable.length
+    ? rankAndInterleave(groups.map((g) => g.flatMap((t) => {
+      const resolved = ranked.find((r) => r._src === t._src && r._server === t._server && r.id === t.id);
+      return resolved?._streamUnavailable ? [] : [resolved || t];
+    })), q)
+    : ranked;
 
-  const tracks = playable.map((t) => {
+  // If verification dropped the fast sources (e.g. Monochrome session-gated)
+  // and only a couple of candidates remain, pull Archive.org in as the
+  // playable fallback instead of returning a thin/dead answer.
+  let finalTracks = playable;
+  if ((finalTracks.length < 3 || (unavailable.length && (finalTracks[0]?._score || 0) < 100)) && !groups.some((g) => g.some((t) => t._src === "ia"))) {
+    const archive = await collectGroups([
+      fallback(() => cachedSearch(`archive:${quality}:${cacheQuery}`, () => searchArchive(q, quality))),
+    ], SLOW_DEADLINE_MS, 1, ctx);
+    if (archive[0]?.length) {
+      const dead = new Set(unavailable.map((t) => `${t._src}:${t._server || ""}:${t.id}`));
+      finalTracks = rankAndInterleave([...groups, ...archive], q)
+        .filter((t) => !dead.has(`${t._src}:${t._server || ""}:${t.id}`));
+    }
+  }
+
+  // Reranking after drops can promote unverified Muzo candidates into the
+  // top slots; verify those too (two rounds covers the promotion chain).
+  for (let round = 0; round < 2; round++) {
+    const pending = finalTracks.slice(0, 4).filter((t) => t._src === "z" && !t._verified);
+    if (!pending.length) break;
+    await Promise.allSettled(pending.map(async (t) => {
+      const u = await muzoLosslessUrl(t.id, env).catch(() => null);
+      if (!u || !(await verifyAudioUrl(u)).ok) t._streamUnavailable = true;
+      else t._verified = true;
+    }));
+    const before = finalTracks.length;
+    finalTracks = finalTracks.filter((t) => !t._streamUnavailable);
+    if (finalTracks.length === before) break;
+  }
+
+  // Monochrome streamer candidates are only playable when their inline
+  // probe verified audio; unverified ones (probe timeout or session gate)
+  // would win Mochy's matcher and then fail, so drop them.
+  finalTracks = finalTracks.filter((t) => !(t._src === "mono" && t._kind === "streamer" && !t.streamURL));
+
+  const tracks = finalTracks.map((t) => {
     const out = { title: t.title, artist: t.artist, album: t.album,
                   duration: t.duration, isrc: t.isrc };
     if (t._bitDepth) out.bitDepth = t._bitDepth;
@@ -1086,11 +1231,9 @@ async function handleSearch(url, env) {
     if (t._src === "ia") out.id = t.id;
     else if (t._src === "instable") out.id = encId(["n", t.id, "x"]);
     else if (t._src === "qobuz") out.id = encId(["q", t._server, "x", t.id]);
+    else if (t._src === "serein") out.id = encId(["serein", t.id, "x"]);
     else if (t._src === "z") out.id = encId(["z", t.id, "x"]);
-    else if (t._src && t._src.startsWith("rezen_")) {
-      const kind = t._src.replace("rezen_", "");
-      out.id = encId([t._src, t.id, "x"]);
-    } else {
+    else {
       const srvIdx = servers.indexOf(t._server);
       out.id = encId(["m", String(srvIdx), t._kind === "relay" ? "r" : "s", t.id]);
     }
@@ -1099,10 +1242,9 @@ async function handleSearch(url, env) {
     if (t.streamURL && t._src !== "z") out.streamURL = t.streamURL;
     return out;
   });
-  // Short edge cache: repeat queries (Mochy replays, retries) skip the
-  // worker entirely. Stream URLs inside stay valid well beyond 60 s.
+  // Do not share provider-dependent or transient search results in edge caches.
   return json({ tracks }, 200, {
-    "cache-control": "public, s-maxage=60, stale-while-revalidate=30",
+    "cache-control": "private, no-store",
   });
 }
 
@@ -1118,10 +1260,15 @@ async function handleStream(id, url, env) {
     if (!server) return json({ error: "not found" }, 404);
     if (d.b === "s") {
       const streamUrl = `${server}/track/${encodeURIComponent(d.trackId)}`;
+      const v = await verifyAudioUrl(streamUrl);
+      if (!v.ok) {
+        if (v.status === 401 || v.status === 403) markDown(server, 10 * 60 * 1000);
+        return json({ error: "not found" }, 404);
+      }
       return json({ url: streamUrl, format: "flac", codec: "flac", quality: "LOSSLESS" });
     }
     const u = await relayStreamUrl(server, d.trackId);
-    if (!u) return json({ error: "not found" }, 404);
+    if (!u || !(await verifyAudioUrl(u)).ok) return json({ error: "not found" }, 404);
     return json({ url: u, format: "flac", codec: "flac", quality: "LOSSLESS" });
   }
 
@@ -1141,55 +1288,52 @@ async function handleStream(id, url, env) {
   }
 
   if (d.src === "n" || d.src === "q") {
+    const allowed = d.src === "q" && d.a && d.trackId &&
+      (await discoverQobuzInstances(env)).includes(d.a);
     const stream = d.src === "n"
       ? (d.a ? await instableStream(d.a, quality) : null)
-      : (d.a && d.trackId ? await qobuzInstanceStream(d.a, d.trackId, quality) : null);
+      : (allowed ? await qobuzInstanceStream(d.a, d.trackId, quality) : null);
     if (!stream) return json({ error: "not found" }, 404);
-    const spec = {
-      5: { format: "mp3", codec: "mp3", quality: "HIGH" },
-      6: { format: "flac", codec: "flac", quality: "LOSSLESS", bitDepth: 16, sampleRate: 44100 },
-      7: { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24 },
-      27: { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24 },
-    }[stream.formatId] || { format: "flac", codec: "flac", quality: "LOSSLESS" };
-    return json({ url: stream.url, ...spec });
+    return json({ url: stream.url, ...audioSpec(stream) });
   }
 
-  if (d.src && d.src.startsWith("rezen_")) {
-    const kind = d.src.replace("rezen_", "");
-    if (!d.a) return json({ error: "not found" }, 404);
-    const stream = await rezenStream(kind, d.a, quality);
-    if (!stream) return json({ error: "not found" }, 404);
-    const spec = {
-      5: { format: "mp3", codec: "mp3", quality: "HIGH" },
-      6: { format: "flac", codec: "flac", quality: "LOSSLESS", bitDepth: 16, sampleRate: 44100 },
-      7: { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24 },
-      27: { format: "flac", codec: "flac", quality: "HI_RES_LOSSLESS", bitDepth: 24 },
-    }[stream.formatId] || { format: "flac", codec: "flac", quality: "LOSSLESS" };
-    return json({ url: stream.url, ...spec });
+  if (d.src === "serein") {
+    const base = sereinBase(env);
+    const stream = base && d.a ? await sereinStream(d.a, base) : null;
+    return stream ? json(stream) : json({ error: "not found" }, 404);
   }
 
   if (d.src === "z") {
     if (!d.a) return json({ error: "not found" }, 404);
     // Verify the track has a lossless file (1 credit, 404 if none — Muzo
     // does not fake one). Then hand Mochy the worker proxy URL.
+    const started = performance.now();
     const u = await muzoLosslessUrl(d.a, env);
     if (!u) return json({ error: "not found" }, 404);
     const base = new URL(url.toString());
     return json({ url: `${base.origin}/muzo-play/${encodeURIComponent(d.a)}`,
                   format: "flac", codec: "flac", quality: "LOSSLESS",
-                  bitDepth: 16, sampleRate: 44100 });
+                  bitDepth: 16, sampleRate: 44100 }, 200, {
+      "Server-Timing": `muzoResolve;dur=${Math.round(performance.now() - started)}`,
+    });
   }
 
   return json({ error: "not found" }, 404);
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const p = url.pathname;
     try {
+      if (p === "/logo.png" || p === "/ultima-logo.webp") {
+        if (request.method !== "GET" && request.method !== "HEAD") return new Response(null,{status:405,headers:{Allow:"GET, HEAD"}});
+        const icon = p === "/logo.png";
+        return new Response(request.method === "HEAD" ? null : icon ? logoAsset : bannerAsset,
+          {headers:{"Content-Type":icon?"image/png":"image/webp","Cache-Control":"public, max-age=86400","X-Content-Type-Options":"nosniff"}});
+      }
       if (p === "/manifest.json" || p === "/manifest") return manifest(env);
-      if (p === "/search") return await handleSearch(url, env);
+      if (p === "/search") return await handleSearch(url, env, ctx);
       const mp = p.match(/^\/muzo-play\/(.+)$/);
       if (mp) return await handleMuzoPlay(decodeURIComponent(mp[1]), request, env);
       const m = p.match(/^\/stream\/(.+)$/);
@@ -1213,7 +1357,7 @@ export default {
       if (p === "/") return landingPage(env);
       return json({ error: "not found" }, 404);
     } catch (e) {
-      return json({ error: String((e && e.message) || e) }, 503);
+      return json({ error: "provider temporarily unavailable" }, 503);
     }
   },
 };
