@@ -7,3 +7,7 @@ compatibility_date = "2024-01-01"
 # Optional overrides:
 #   wrangler secret put QOBUZ_APP_ID
 #   wrangler secret put QOBUZ_APP_SECRET
+
+[[rules]]
+type = "Data"
+globs = ["**/*.bin"]
